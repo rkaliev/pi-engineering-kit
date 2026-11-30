@@ -18,7 +18,8 @@ import { bare, blankQuoted, follow, heredocs, MOVES, moveSegments, parseMove, pl
 import { canonical, projectRepos } from "./repos.ts";
 import { allLandings, baseBranch, currentBranch, pushedToBase, type Landing } from "./workdocs.ts";
 
-export type Verdict = "Yes" | "With fixes" | "No" | "Inconclusive";
+/** `Waived` is never a reviewer's word: only the user's waive-review command records it (see `waiveReview`). */
+export type Verdict = "Yes" | "With fixes" | "No" | "Inconclusive" | "Waived";
 
 /** One reviewer run's verdict on one commit. A run that failed counts as Inconclusive for the commit it reviewed. */
 export interface ReviewRecord {
@@ -62,7 +63,8 @@ export interface ReviewGateOptions {
 	repoOf?: (dir: string) => string | undefined;
 }
 
-const RANK: Record<Verdict, number> = { Yes: 0, "With fixes": 1, Inconclusive: 2, No: 3 };
+const WAIVED_REPORT = "Waived by the user with the waive-review command: no reviewer ran for this commit.";
+const RANK: Record<Verdict, number> = { Yes: 0, Waived: 0, "With fixes": 1, Inconclusive: 2, No: 3 };
 // A verdict word followed by `/` or `|` is the unfilled template line, not a verdict.
 const VERDICT = /Ready to merge[*_]*:[*_\s]*(Yes|No|With fixes|Inconclusive)\b(?![*_\s]*[/|])/gi;
 const HEAD = /Reviewed HEAD[*_]*:[*_\s`]*([0-9a-f]{7,40})\b/gi;
@@ -128,7 +130,7 @@ export function recordVerdict(projectDir: string, rev: string, verdict: Verdict,
 	for (const [i, { dir: repo, sha }] of found.entries()) {
 		const base = bases[i];
 		// A Yes counts only with its range; a verdict short of Yes holds a landing back without one (a shallow clone).
-		if (extra.base !== undefined && !base && verdict === "Yes") continue;
+		if (extra.base !== undefined && !base && passes(verdict)) continue;
 		const record: ReviewRecord = { sha, base, verdict, promptId: ids.promptId, at: Date.now(), report: extra.report?.slice(0, MAX_REPORT) };
 		const dir = repoStore(repo, root, extra.deadline);
 		// The folder's own key is where nothing reads this repository's records: no answer is a miss.
@@ -152,9 +154,42 @@ export function recordVerdict(projectDir: string, rev: string, verdict: Verdict,
 	}
 	// A verdict that holds a landing back should reach every repository that has the commit, or a parallel Yes there
 	// stands alone: the caller is told which way it missed, and the records written stay as they are.
-	const missed = verdict !== "Yes" && (failure !== undefined || !complete) ? (failure ?? "a repository could not be searched in time") : undefined;
+	const missed = !passes(verdict) && (failure !== undefined || !complete) ? (failure ?? "a repository could not be searched in time") : undefined;
 	if (first) return missed === undefined ? first : { ...first, missed };
 	return failure ?? `Reviewed BASE ${extra.base} is not a commit in ${here(projectDir)}`;
+}
+
+/** What `waiveReview` did: the commits it waived, and why it waived nothing or missed a repository. */
+export interface WaiveResult {
+	waived: Array<{ dir: string; sha: string }>;
+	problems: string[];
+}
+
+/**
+ * The user's waiver (the waive-review command, never a reviewer's report): `Waived` for the HEAD of the session's
+ * repository, or in a folder of repositories for each repository whose HEAD isn't on its remote base yet. It lands that
+ * exact commit only, like a Yes; its range starts at the merge-base, so it covers the whole branch.
+ */
+export function waiveReview(projectDir: string, ids: { promptId: string; run: string }, root?: string): WaiveResult {
+	const { kind, repos } = projectRepos(projectDir);
+	const dirs = kind === "repo" ? [projectDir] : repos.map((r) => join(projectDir, r));
+	const result: WaiveResult = { waived: [], problems: [] };
+	for (const dir of dirs) {
+		const sha = git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+		const base = baseBranch(dir);
+		if (!sha || base === undefined) continue;
+		const anchor = anchorRef(dir, "origin", base);
+		// Already on the remote base: nothing would land, so there is nothing to waive.
+		if (isAncestor(dir, sha, anchor)) continue;
+		const from = git(dir, ["merge-base", sha, anchor]);
+		const recorded = from ? recordVerdict(projectDir, sha, "Waived", ids, root, { base: from, report: WAIVED_REPORT }) : `${short(sha)} shares no history with ${anchor}`;
+		if (typeof recorded === "string") result.problems.push(recorded);
+		else result.waived.push({ dir, sha });
+	}
+	if (result.waived.length === 0 && result.problems.length === 0) {
+		result.problems.push(`nothing to waive: ${kind === "workspace" ? "no repository here has a HEAD" : "HEAD is"} ahead of its remote base branch`);
+	}
+	return result;
 }
 
 /**
@@ -449,7 +484,7 @@ export function reviewChain(projectDir: string, sha: string, root?: string): Arr
 
 /** The number of the round that follows `chain` (newest first), counted from the last Yes: a Yes closes a converged scope. */
 export function roundNumber(chain: Array<{ verdict: Verdict }>): number {
-	const yes = chain.findIndex((r) => r.verdict === "Yes");
+	const yes = chain.findIndex((r) => passes(r.verdict));
 	return (yes === -1 ? chain.length : yes) + 1;
 }
 
@@ -938,7 +973,7 @@ function uncovered(where: string, projectDir: string, base: string, ref: string,
 			: `no reviewer verdict recorded for ${short(sha)}.`;
 	}
 	// "With fixes" passes only after the fixes and a re-review of them, which gives a new verdict.
-	if (match.verdict !== "Yes") return `the review of ${short(match.sha)} returned "${match.verdict}".`;
+	if (!passes(match.verdict)) return `the review of ${short(match.sha)} returned "${match.verdict}".`;
 	// The reviewed range must reach the remote base, directly or through earlier rounds. Without a tracking
 	// ref (no remote) the local base branch is all there is.
 	const chain: Chain = { where, rounds: reviews, anchor: anchorRef(where, remote, base), memo: new Map(), ancestors: new Map(), calls: 0 };
@@ -1076,6 +1111,11 @@ function prune(dir: string, now = Date.now()): void {
 			// raced with another hook: ignore
 		}
 	}
+}
+
+/** A verdict that lands its commit: the reviewer's Yes, or the user's waiver. */
+function passes(verdict: Verdict): boolean {
+	return verdict === "Yes" || verdict === "Waived";
 }
 
 function normalize(word: string): Verdict {

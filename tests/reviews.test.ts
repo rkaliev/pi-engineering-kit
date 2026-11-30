@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { slowGit } from "./slow-git.ts";
-import { checkGateFiles, checkReview, checkReviewerCommand, parseReview, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
+import { checkGateFiles, checkReview, checkReviewerCommand, parseReview, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
 import { blankQuoted, quotedComments, segmentFolders, stripRedirects } from "../extensions/lib/shell.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -1670,4 +1670,41 @@ test("touchedPrs: a push after a plain cd is in that folder", () => {
 test("touchedPrs: at most three, without repeats", () => {
 	assert.deepEqual(touchedPrs("git push && git push", "/repo"), [{ dir: "/repo" }]);
 	assert.equal(touchedPrs("git push origin a && git push origin b && git push origin c && git push origin d", "/repo").length, 3);
+});
+
+const WAIVER = { promptId: "u1", run: "user-waiver" };
+
+test("waiveReview records Waived for HEAD, which lands that exact commit only", () => {
+	const { dir, root, head, check, commit } = repo();
+	assert.deepEqual(waiveReview(dir, WAIVER, root), { waived: [{ dir, sha: head }], problems: [] });
+	assert.equal(check("gh pr create --fill"), undefined);
+	assert.equal(check("git push origin feat/a:main"), undefined);
+	const next = commit({ "src/b.ts": "export const b = 1;\n" });
+	assert.match(check("gh pr create --fill")!.reason!, new RegExp(`no reviewer verdict recorded for ${next.slice(0, 7)}`));
+});
+
+test("waiveReview waives nothing on a branch level with its remote base", () => {
+	const { dir, root, git } = repo();
+	git("switch", "-q", "main");
+	const result = waiveReview(dir, WAIVER, root);
+	assert.deepEqual(result.waived, []);
+	assert.match(result.problems.join("\n"), /nothing to waive/);
+});
+
+test("in a folder of repositories waiveReview waives each repository whose HEAD is ahead of its remote base", () => {
+	const parent = temp("reviews-ws-");
+	const root = temp("reviews-ws-records-");
+	const a = repo(join(parent, "a"), root);
+	const b = repo(join(parent, "b"), root);
+	b.git("switch", "-q", "main");
+	const result = waiveReview(parent, WAIVER, root);
+	assert.deepEqual(result.waived.map((w) => w.sha), [a.head]);
+	assert.deepEqual(result.problems, []);
+	assert.equal(checkReview("gh pr create --fill", a.dir, parent, OPTIONS, root), undefined);
+});
+
+test("a reviewer's report can't claim Waived, and Waived closes the round count like Yes", () => {
+	assert.equal(parseReview(report("abc1234", "Waived", "0000aaa")), undefined, "only the user's command records Waived");
+	assert.equal(roundNumber([{ verdict: "Waived" }, { verdict: "No" }]), 1);
+	assert.equal(roundNumber([{ verdict: "No" }, { verdict: "Waived" }, { verdict: "No" }]), 2);
 });
