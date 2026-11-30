@@ -1,6 +1,6 @@
 # Fewer, later local review rounds
 
-Status: plan approved (2026-12-01)
+Status: in progress
 <!-- draft → design approved (YYYY-MM-DD) → plan approved (YYYY-MM-DD) → in progress. Lives only on its work branch at docs/tasks/YYYY-MM-DD-<slug>.md: when the work is finished, what lasts moves to docs/ and this file is deleted. -->
 Base: 3ad05ee
 Links: workspace study of fortune-os gates (2026-11-30); FRAMEWORK-SOURCES section to be added
@@ -114,11 +114,11 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 **Files:** Modify `lib/reviews.ts` (Claude) = `extensions/lib/reviews.ts` (pi) · `scripts/review-log.ts` (both) · Test `tests/reviews.test.ts` (both)
 **Interfaces:** Produces `type Verdict = "Yes" | "With fixes" | "No" | "Inconclusive" | "Waived"` and `waiveReview(projectDir: string, ids: { promptId: string; run: string }, root?: string): { waived: Array<{ dir: string; sha: string }>; problems: string[] }`
 
-- [ ] Write failing tests in `tests/reviews.test.ts`: `waived HEAD lands` (fixture repo with a branch ahead of `origin/main`; `waiveReview` then `checkReview("git push origin HEAD:main", …)` → no block); `waiver covers only that commit` (new commit after the waiver → block naming the new SHA); `reviewer text never yields Waived` (`parseReview` of a report with `Ready to merge: Waived` → `undefined` or `Inconclusive`, never `Waived`); `Waived closes the round count` (`roundNumber([{verdict:"Waived"}, {verdict:"No"}])` → 1); `a branch level with its remote base waives nothing` (`waived: []`, one problem). Stub `waiveReview` returning `{ waived: [], problems: [] }`
-- [ ] Run `node --test tests/reviews.test.ts` → expect FAIL on the assertions above
-- [ ] Implement: `Waived` in `Verdict` and `RANK` (rank 0, same as Yes); `uncovered` accepts `Waived` as it accepts `Yes`; `roundNumber` treats `Waived` as `Yes`; `waiveReview` records `Waived` with `base` = merge-base of HEAD and the anchor ref, for the session repository, or in a folder of repositories for each repository (`projectRepos`) whose HEAD isn't on its anchor; `review-log` prints `Waived (by the user)`
-- [ ] Run `node --test tests/reviews.test.ts` → PASS; copy the file to the other edition, run its suite → PASS; `cmp` the two copies → identical
-- [ ] Commit `feat(review-gate): add the user waiver verdict` in each repo
+- [x] Write failing tests in `tests/reviews.test.ts`: `waived HEAD lands` (fixture repo with a branch ahead of `origin/main`; `waiveReview` then `checkReview("git push origin HEAD:main", …)` → no block); `waiver covers only that commit` (new commit after the waiver → block naming the new SHA); `reviewer text never yields Waived` (`parseReview` of a report with `Ready to merge: Waived` → `undefined` or `Inconclusive`, never `Waived`); `Waived closes the round count` (`roundNumber([{verdict:"Waived"}, {verdict:"No"}])` → 1); `a branch level with its remote base waives nothing` (`waived: []`, one problem). Stub `waiveReview` returning `{ waived: [], problems: [] }`
+- [x] Run `node --test tests/reviews.test.ts` → expect FAIL on the assertions above
+- [x] Implement: `Waived` in `Verdict` and `RANK` (rank 0, same as Yes); `uncovered` accepts `Waived` as it accepts `Yes`; `roundNumber` treats `Waived` as `Yes`; `waiveReview` records `Waived` with `base` = merge-base of HEAD and the anchor ref, for the session repository, or in a folder of repositories for each repository (`projectRepos`) whose HEAD isn't on its anchor; `review-log` prints `Waived (by the user)`
+- [x] Run `node --test tests/reviews.test.ts` → PASS; copy the file to the other edition, run its suite → PASS; `cmp` the two copies → identical
+- [x] Commit `feat(review-gate): add the user waiver verdict` in each repo
 
 ### Task 2: `Yes` carried across a conflict-free rebase
 
@@ -189,4 +189,8 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 
 ## Progress
 
-None yet
+- Baseline (2026-12-01): kit verify script, all 6 checks pass (typecheck and test in src, src_claude, src_jig).
+- Drift: none; the plan was written at this HEAD. Pre-flight: the Interfaces of Tasks 1–5 agree.
+- Ruling: review-log shows the waiver through its stored report ("Waived by the user with the waive-review command…") under the existing `## Reviewer run <run> — <verdict>` line, instead of a special case in the script — one source of the text — cost if wrong: a one-line script change.
+- Note: the `parseReview` assertion of the Task 1 round-count test passed before the change (a regression guard); its RED driver is `roundNumber`.
+- Task 1: complete (pi ac58efc..d06c42f; verify --only typecheck and test of both editions → PASS, reviews.test.ts 122/122)
