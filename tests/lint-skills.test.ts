@@ -69,7 +69,7 @@ const ALLOWED_NAMES = [
 	"append-only", "auto-detect", "cache-level", "content-heavy", "copy-pasted", "e-mail", "expect-expect", "feel-breaking",
 	"getting-started", "gh-ost", "merge-base", "no-conditional-expect", "no-disabled-tests", "no-focused-tests", "node-version-file",
 	"non-closing", "osv-scanner", "outside-in", "per-project", "personal-data", "pi-subagents", "pip-audit", "playwright-bdd",
-	"pt-online-schema-change", "re-fetch", "re-run", "read-only", "schema-first", "server-rendered", "task-file", "transaction-scoped",
+	"pt-online-schema-change", "re-fetch", "re-run", "read-only", "schema-first", "server-rendered", "task-file", "transaction-scoped", "waive-review",
 	"ts-monorepo", "type-only",
 ];
 /** Agents a name may refer to: those pi-subagents provides, and the package itself ("`pi-subagents` agents"). */
@@ -222,4 +222,20 @@ test("checklist rules carry unique stable IDs", () => {
 		const numbers = [...ids, ...retired].filter((id) => id.startsWith(`${prefix}-`)).map((id) => Number(id.slice(prefix.length + 1))).sort((a, b) => a - b);
 		assert.deepEqual(numbers, Array.from({ length: highest }, (_, i) => i + 1), `${prefix}: IDs in use and retired must be 01..${highest}`);
 	}
+});
+
+test("review process: one review per branch, only on verified code, two rounds before the user decides", () => {
+	const read = (path: string) => readFileSync(join(skillsDir, path), "utf8");
+	const executing = read("executing-plans/SKILL.md");
+	assert.doesNotMatch(executing, /After 3 rounds/, "no per-task review loop");
+	assert.doesNotMatch(executing, /Dispatch a fresh `reviewer`/, "no reviewer per plan task");
+	const requesting = read("requesting-code-review/SKILL.md");
+	assert.doesNotMatch(requesting, /after each task in subagent-per-task execution/);
+	assert.match(requesting, /only on verified code/);
+	assert.match(requesting, /two rounds/);
+	assert.match(requesting, /waive-review/);
+	assert.match(read("receiving-code-review/SKILL.md"), /after round 2/);
+	const gate = read("requesting-code-review/references/review-gate.md");
+	assert.match(gate, /Waived/);
+	assert.match(gate, /conflict-free rebase/);
 });

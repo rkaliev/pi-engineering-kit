@@ -42,8 +42,7 @@ Keep long command output out of context: redirect it to a file and read the tail
 For each task:
 1. Dispatch an implementer (`worker` in pi-subagents) with only what it needs: the task text verbatim, the Interfaces it consumes, the global constraints, the verification commands, and the instructions in `references/implementer-instructions.md`, verbatim.
 2. Don't trust the report. Check `git diff BASE..HEAD` and run the tests yourself.
-3. Dispatch a fresh `reviewer` using `../requesting-code-review/reviewer-prompt.md` on `BASE..HEAD`.
-4. Send Critical and Important findings to the same worker to fix, with its report (it keeps its context); then re-review. After 3 rounds without convergence, stop and ask the user.
+3. No reviewer per task: the whole branch gets one review at Finish. A problem you find in step 2 goes back to the same worker, with its report (it keeps its context).
 
 Run implementers **sequentially**, one at a time on the same tree. For independent read-only work, see dispatching-parallel-agents.
 
@@ -54,5 +53,5 @@ The final review is the last step before landing, because a verdict covers exact
 2. **Task file:** an unticked `- [ ]` in its Plan is a step not done: tell the user which and why, and add it to Follow-ups. Move what lasts into the topic chapter and `docs/decisions/` (writing-documentation), show the user the Follow-ups, then delete the file in one commit (`docs: remove the task file for <feature>`). The guard blocks a PR or merge while it exists.
 3. If the branch must be rebased onto a newer base, do it now.
 4. Apply verification-before-completion.
-5. Review the whole branch on this HEAD with requesting-code-review, with the plan's Review focus and the rulings from the task file's last commit. Fix Critical and Important findings with RED→GREEN, and re-review until `Yes` for the current HEAD. Report Minor findings.
-6. Use the finishing section of git-workflow. Any change after the `Yes` (a commit, an amend, a rebase) needs a new review first.
+5. Review the whole branch on this HEAD with requesting-code-review, with the plan's Review focus and the rulings from the task file's last commit. Fix Critical and Important findings with RED→GREEN and re-review, at most two rounds (requesting-code-review). Report Minor findings.
+6. Use the finishing section of git-workflow. Any change after the `Yes` (a commit, an amend, a rebase with conflicts) needs a new review first.
