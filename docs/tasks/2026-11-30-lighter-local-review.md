@@ -147,23 +147,23 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 **Files:** Modify `hooks/hooks.json` (PreToolUse matcher adds `Agent`) · `lib/hooks.ts` (`HookInput.prompt`, `preToolUse` Agent branch, `userPromptSubmit` waiver, `verifiedAt` in the review gate options) · Create `skills/waive-review/SKILL.md` (`disable-model-invocation: true`) · Test `tests/hooks.test.ts`
 **Interfaces:** Consumes Tasks 1–3
 
-- [ ] Live probe before the tests: a throwaway plugin dir in the scratchpad with a UserPromptSubmit hook that dumps stdin, `claude -p --plugin-dir <it> "/<plugin>:waive-review"` and a typed sentence containing it; record the exact `prompt` value in Progress. Match rule from the result: the trimmed prompt equals `/eng-kit:waive-review` or `/waive-review` (project install)
-- [ ] Write failing hook e2e tests: `Agent reviewer on unverified edits is denied` (state `unverified`, `subagent_type: "eng-kit:reviewer"` → `permissionDecision: "deny"` naming the verify script); same for `"reviewer"` and for `run_in_background: true`; `other agents pass`; `third round asks` (two recorded non-Yes prompts on the branch → `"ask"`); `waive-review prompt records Waived` (UserPromptSubmit with the probed prompt → record for HEAD, `additionalContext` names the SHA); `a mention doesn't waive` (prompt `please run /eng-kit:waive-review`) → no record; `push after rebase carries` (verified state, clean tree → allow)
-- [ ] Run `node --test tests/hooks.test.ts` → FAIL on those
-- [ ] Implement the wiring; the Agent branch loads state, runs `trackTree` + `creditByContent` within `KEY_BUDGET_MS` as `reviewerStop` does, and computes owed commands as `stopGates` does; `verifiedAt` = not `unverified` and `cleanAt(fresh, sha)`
-- [ ] Run `npm test`, `npm run typecheck`, `npm run validate` → PASS
-- [ ] Commit `feat(hooks): check reviewer dispatch and record the user waiver`
+- [x] Live probe before the tests: a throwaway plugin dir in the scratchpad with a UserPromptSubmit hook that dumps stdin, `claude -p --plugin-dir <it> "/<plugin>:waive-review"` and a typed sentence containing it; record the exact `prompt` value in Progress. Match rule from the result: the trimmed prompt equals `/eng-kit:waive-review` or `/waive-review` (project install)
+- [x] Write failing hook e2e tests: `Agent reviewer on unverified edits is denied` (state `unverified`, `subagent_type: "eng-kit:reviewer"` → `permissionDecision: "deny"` naming the verify script); same for `"reviewer"` and for `run_in_background: true`; `other agents pass`; `third round asks` (two recorded non-Yes prompts on the branch → `"ask"`); `waive-review prompt records Waived` (UserPromptSubmit with the probed prompt → record for HEAD, `additionalContext` names the SHA); `a mention doesn't waive` (prompt `please run /eng-kit:waive-review`) → no record; `push after rebase carries` (verified state, clean tree → allow)
+- [x] Run `node --test tests/hooks.test.ts` → FAIL on those
+- [x] Implement the wiring; the Agent branch loads state, runs `trackTree` + `creditByContent` within `KEY_BUDGET_MS` as `reviewerStop` does, and computes owed commands as `stopGates` does; `verifiedAt` = not `unverified` and `cleanAt(fresh, sha)`
+- [x] Run `npm test`, `npm run typecheck`, `npm run validate` → PASS
+- [x] Commit `feat(hooks): check reviewer dispatch and record the user waiver`
 
 ### Task 5: pi wiring
 
 **Files:** Modify `extensions/guard.ts` · Test `tests/extensions.test.ts`
 **Interfaces:** Consumes Tasks 1–3
 
-- [ ] Write failing tests: `subagent reviewer on unverified edits is blocked` (`tool_call` `subagent` with `agent: "reviewer"`, and with `tasks: [{ agent: "reviewer" }]`, while `verifyState.unverified`) → `{ block: true }` naming the owed commands; `third round confirms` (UI confirm called; declined → block; no UI → block); `/waive-review records Waived` (registered command handler → record for HEAD, notifies the SHA); `landing after rebase carries` with verified state
-- [ ] Run `node --test tests/extensions.test.ts` → FAIL
-- [ ] Implement: collect agent names from `input.agent`, `input.tasks[].agent`, `input.chain[].agent`; `pi.registerCommand("waive-review", …)`; `verifiedAt` from `verifyState` (not `unverified`, clean tree, HEAD = sha)
-- [ ] Run `npm test`, `npm run typecheck` → PASS
-- [ ] Commit `feat(guard): check reviewer dispatch and add /waive-review`
+- [x] Write failing tests: `subagent reviewer on unverified edits is blocked` (`tool_call` `subagent` with `agent: "reviewer"`, and with `tasks: [{ agent: "reviewer" }]`, while `verifyState.unverified`) → `{ block: true }` naming the owed commands; `third round confirms` (UI confirm called; declined → block; no UI → block); `/waive-review records Waived` (registered command handler → record for HEAD, notifies the SHA); `landing after rebase carries` with verified state
+- [x] Run `node --test tests/extensions.test.ts` → FAIL
+- [x] Implement: collect agent names from `input.agent`, `input.tasks[].agent`, `input.chain[].agent`; `pi.registerCommand("waive-review", …)`; `verifiedAt` from `verifyState` (not `unverified`, clean tree, HEAD = sha)
+- [x] Run `npm test`, `npm run typecheck` → PASS
+- [x] Commit `feat(guard): check reviewer dispatch and add /waive-review`
 
 ### Task 6: skills
 
@@ -202,3 +202,8 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Ruling: `branchRounds` counts distinct (commit, prompt) pairs from HEAD back to the first commit with a passing record, not distinct prompts — an agent that runs round 1, fixes and round 2 in one user prompt would count one round — cost if wrong: none known; a rebase resets the count (old commits leave the walk), accepted since the threat model is a forgotten review, not an adversarial agent.
 - Refactor: `readRecords` (every raw record) is now shared by `readReviews` and `branchRounds`.
 - Task 3: complete (pi 99a0266..88e48e3; verify --only typecheck and test of both editions → PASS)
+- Task 4: complete in the Claude edition (eng-kit 32963dd..8075c7d; see its task file for the UserPromptSubmit probe).
+- Ruling: `checkReviewDispatch` takes `verifyLine` as a whole phrase (Claude: "`node …/verify.ts` as a command of its own"; pi: "the run_verification tool (or: …)") — pi runs checks with a tool, not a shell line — cost if wrong: none; one wording in the shared lib.
+- Ruling: pi owes every configured command when unverified (its guard can't see the verify extension's per-command green set) — cost if wrong: a review blocked a little longer than Claude's for a docs-only edit with `paths`.
+- Note: pi `verifiedAt` = no unverified edits (after `creditByContent`), HEAD = sha, `git status --porcelain` empty.
+- Task 5: complete (pi 61c7e74..99bc302; verify --only typecheck and test of both editions → PASS)
