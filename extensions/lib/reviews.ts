@@ -61,6 +61,8 @@ export interface ReviewGateOptions {
 	powershell?: boolean;
 	/** In a workspace: the repository folder holding a folder, so a checkout nested in another repository is told apart. */
 	repoOf?: (dir: string) => string | undefined;
+	/** Whether the session's checks passed on content equal to `sha` (a clean tree there): a Yes carries over only then. */
+	verifiedAt?: (where: string, sha: string) => boolean;
 }
 
 const WAIVED_REPORT = "Waived by the user with the waive-review command: no reviewer ran for this commit.";
@@ -621,7 +623,7 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 				if (ref === undefined) {
 					return { action: "confirm", reason: "Review gate: can't tell locally which commit this PR/MR merge lands. Check that its head commit has a Yes review, or merge it by branch name." };
 				}
-				const problem = uncovered(where, projectDir, base, ref, remote, root);
+				const problem = uncovered(where, projectDir, base, ref, remote, root, options.verifiedAt);
 				if (problem) return decision(options.missing, problem, options);
 			}
 		}
@@ -952,7 +954,7 @@ function targets(l: Exclude<Landing, { kind: "commit" }>, where: string, base: s
 	return refs.length === 0 ? [undefined] : refs;
 }
 
-function uncovered(where: string, projectDir: string, base: string, ref: string, remote: string, root?: string): string | undefined {
+function uncovered(where: string, projectDir: string, base: string, ref: string, remote: string, root?: string, verifiedAt?: (where: string, sha: string) => boolean): string | undefined {
 	const sha = git(where, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
 	if (!sha) return `can't resolve ${ref}.`;
 	// Already on the remote's base branch: nothing new lands. Only a remote-tracking ref proves that; the
@@ -966,6 +968,10 @@ function uncovered(where: string, projectDir: string, base: string, ref: string,
 	const reviews = readReviews(storeFor(projectDir, where, "verdicts"), root);
 	const match = reviews.find((r) => r.sha === sha);
 	if (!match) {
+		// A rebase without conflicts keeps the change a Yes reviewed: that Yes carries over once the checks pass here.
+		const carried = carry(where, projectDir, sha, reviews, anchorRef(where, remote, base), root, verifiedAt);
+		if (carried === true) return undefined;
+		if (carried !== undefined) return carried;
 		// Name an earlier review only when it was of this branch (an ancestor): then the branch changed after it.
 		const earlier = reviews.find((r) => isAncestor(where, r.sha, sha));
 		return earlier
@@ -982,6 +988,50 @@ function uncovered(where: string, projectDir: string, base: string, ref: string,
 	if (chain.calls >= MAX_CHAIN_CALLS) return `the review of ${short(sha)} chains through more review rounds than the guard checks (${MAX_CHAIN_CALLS} git calls). Review the whole branch from its merge-base.`;
 	const range = match.bases.length > 0 ? `${short(match.bases[0]!)}..${short(sha)}` : "no recorded range (a review from before ranges were recorded)";
 	return `the review of ${short(sha)} does not cover the whole branch: it covers ${range}, and nothing reviewed connects it to ${anchor.replace(/^refs\/(remotes|heads)\//, "")}. Review the whole branch from its merge-base, or the commits before ${short(match.bases[0] ?? sha)}.`;
+}
+
+/**
+ * What a branch changes, independent of where its base is: the diff from its merge-base with `anchor` to `sha`, hunk
+ * line numbers left out, so a conflict-free rebase keeps it and any other change (a context line, the content, a
+ * file name or mode, a binary blob) doesn't. Undefined when git can't tell.
+ */
+export function changeIdentity(where: string, sha: string, anchor: string): string | undefined {
+	const from = git(where, ["merge-base", sha, anchor]);
+	if (!from) return undefined;
+	const diff = git(where, ["diff", "--no-color", "--no-ext-diff", "--no-renames", "--no-textconv", "-U1", from, sha]);
+	const numstat = git(where, ["diff", "--numstat", "-z", "--no-renames", from, sha]);
+	if (diff === undefined || numstat === undefined) return undefined;
+	// A text file's blob ids change when the base changed another part of it, so they are left out; a binary file has
+	// no text to compare, so its new content counts by its blob id. Only the line numbers go: a hunk keeps its context
+	// lines and the heading git gives it (the enclosing function's line), so a base that changed either needs a review.
+	const text = diff.replace(/^index [0-9a-f]+\.\.[0-9a-f]+.*$/gm, "").replace(/^@@ -\d+(,\d+)? \+\d+(,\d+)? @@/gm, "@@");
+	const binary = numstat.split("\0").filter((entry) => entry.startsWith("-\t-\t")).map((entry) => {
+		const path = entry.slice(4);
+		return `${path}\0${git(where, ["rev-parse", "--verify", "--quiet", `${sha}:${path}`]) ?? "deleted"}`;
+	});
+	return hash(`${text}\0${binary.join("\0")}`);
+}
+
+/** Reviewed commits whose Yes may carry to another commit with the same change: the newest few, not yet on the base. */
+const MAX_CARRY = 5;
+
+/**
+ * A Yes for another commit with the same change (see `changeIdentity`), carried to `sha` once the checks passed on it:
+ * `true` when recorded, a reason when the checks haven't passed yet, undefined when no reviewed change matches.
+ */
+function carry(where: string, projectDir: string, sha: string, reviews: ReviewRound[], anchor: string, root: string | undefined, verifiedAt?: (where: string, sha: string) => boolean): true | string | undefined {
+	const candidates = reviews.filter((r) => r.verdict === "Yes" && r.sha !== sha && !isAncestor(where, r.sha, anchor)).slice(0, MAX_CARRY);
+	if (candidates.length === 0) return undefined;
+	const mine = changeIdentity(where, sha, anchor);
+	const same = mine === undefined ? undefined : candidates.find((r) => changeIdentity(where, r.sha, anchor) === mine);
+	if (!same) return undefined;
+	if (!verifiedAt?.(where, sha)) {
+		return `no reviewer verdict recorded for ${short(sha)}; it is the same change as ${short(same.sha)}, whose Yes carries over once the checks pass on this commit: run the checks, then land again.`;
+	}
+	const from = git(where, ["merge-base", sha, anchor]);
+	const report = `Yes carried from ${short(same.sha)} (${same.sha}): the same change on a newer base, and the checks passed on this commit.`;
+	const recorded = from ? recordVerdict(projectDir, sha, "Yes", { promptId: `carried-${Date.now()}`, run: "carried" }, root, { base: from, report }) : "no merge-base";
+	return typeof recorded === "string" ? `no reviewer verdict recorded for ${short(sha)}; carrying the Yes of ${short(same.sha)} failed: ${recorded}.` : true;
 }
 
 /**

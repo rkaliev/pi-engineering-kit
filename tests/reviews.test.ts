@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { slowGit } from "./slow-git.ts";
-import { checkGateFiles, checkReview, checkReviewerCommand, parseReview, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
+import { checkGateFiles, checkReview, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
 import { blankQuoted, quotedComments, segmentFolders, stripRedirects } from "../extensions/lib/shell.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -1707,4 +1707,87 @@ test("a reviewer's report can't claim Waived, and Waived closes the round count 
 	assert.equal(parseReview(report("abc1234", "Waived", "0000aaa")), undefined, "only the user's command records Waived");
 	assert.equal(roundNumber([{ verdict: "Waived" }, { verdict: "No" }]), 1);
 	assert.equal(roundNumber([{ verdict: "No" }, { verdict: "Waived" }, { verdict: "No" }]), 2);
+});
+
+const VERIFIED: ReviewGateOptions = { ...OPTIONS, verifiedAt: () => true };
+
+/** The base moves by an unrelated commit, and the work branch is rebased onto it without conflicts. */
+function rebasedOntoMovedBase(r: ReturnType<typeof repo>): string {
+	r.git("switch", "-q", "main");
+	r.commit({ "src/other.ts": "export const other = 1;\n" });
+	r.git("push", "-q", "origin", "main");
+	r.git("switch", "-q", "feat/a");
+	r.git("rebase", "-q", "main");
+	return r.git("rev-parse", "HEAD");
+}
+
+test("a Yes carries to a conflict-free rebase of the same change once the checks passed on it", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	const rebased = rebasedOntoMovedBase(r);
+	assert.notEqual(rebased, r.head);
+	assert.equal(r.check("gh pr create --fill", VERIFIED), undefined);
+	const carried = readReports(r.dir, rebased, r.root);
+	assert.equal(carried.length, 1);
+	assert.equal(carried[0]!.verdict, "Yes");
+	assert.match(carried[0]!.report, new RegExp(`carried from ${r.head.slice(0, 7)}`));
+});
+
+test("a carried Yes needs the checks to pass on the rebased content first", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	rebasedOntoMovedBase(r);
+	assert.match(r.check("gh pr create --fill", { ...OPTIONS, verifiedAt: () => false })!.reason!, /same change as .*run the checks/);
+	assert.equal(action(r.check("gh pr create --fill", OPTIONS)), "block", "no verifiedAt: nothing carries");
+});
+
+test("a Yes doesn't carry when a context line, the content or a file name changed", () => {
+	// Context: the same added line, but the line above it now reads differently (a resolved conflict).
+	const c = repo();
+	const reviewed = c.commit({ "src/base.ts": "export const base = 1;\nexport const extra = 2;\n" });
+	c.review(report(reviewed, "Yes", c.base));
+	c.git("switch", "-q", "main");
+	c.commit({ "src/base.ts": "export const base = 10;\n" });
+	c.git("push", "-q", "origin", "main");
+	c.git("switch", "-qc", "feat/b");
+	c.commit({ "src/a.ts": "export const a = 1;\n", "docs/tasks/2026-01-01-a.md": "# A\n", "src/base.ts": "export const base = 10;\nexport const extra = 2;\n" });
+	assert.equal(action(c.check("gh pr create --fill", VERIFIED)), "block", "context line changed");
+
+	// Content: an amend that changes what the branch adds.
+	const a = repo();
+	a.review(report(a.head, "Yes", a.base));
+	writeFileSync(join(a.dir, "src/a.ts"), "export const a = 2;\n");
+	a.git("commit", "-qam", "amended", "--amend");
+	assert.equal(action(a.check("gh pr create --fill", VERIFIED)), "block", "content changed");
+
+	// File name: the same file moved after the Yes.
+	const n = repo();
+	n.review(report(n.head, "Yes", n.base));
+	n.git("mv", "src/a.ts", "src/b.ts");
+	n.git("commit", "-qm", "renamed", "--amend");
+	assert.equal(action(n.check("gh pr create --fill", VERIFIED)), "block", "renamed");
+});
+
+test("a Yes carries when the base changed another part of a file the branch changes", () => {
+	const r = repo(undefined, undefined, "one\ntwo\nthree\nfour\nfive\nsix\n");
+	const reviewed = r.commit({ "README.md": "one\ntwo\nthree\nfour\nfive\nsix\nseven\n" });
+	r.review(report(reviewed, "Yes", r.base));
+	r.git("switch", "-q", "main");
+	r.commit({ "README.md": "ONE\ntwo\nthree\nfour\nfive\nsix\n" });
+	r.git("push", "-q", "origin", "main");
+	r.git("switch", "-q", "feat/a");
+	r.git("rebase", "-q", "main");
+	assert.equal(r.check("gh pr create --fill", VERIFIED), undefined);
+});
+
+test("a Yes doesn't carry when a binary file changed after it", () => {
+	const r = repo();
+	writeFileSync(join(r.dir, "logo.png"), Buffer.from([0, 1, 2, 3, 0, 255]));
+	r.git("add", "logo.png");
+	r.git("commit", "-qm", "logo");
+	const reviewed = r.git("rev-parse", "HEAD");
+	r.review(report(reviewed, "Yes", r.base));
+	writeFileSync(join(r.dir, "logo.png"), Buffer.from([0, 1, 2, 3, 0, 254]));
+	r.git("commit", "-qam", "logo", "--amend");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block");
 });
