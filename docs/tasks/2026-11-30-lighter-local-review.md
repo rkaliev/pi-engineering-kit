@@ -136,11 +136,11 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 **Files:** Modify `reviews.ts` (both) · Test `tests/reviews.test.ts` (both)
 **Interfaces:** Produces `branchRounds(where: string, projectDir: string, root?: string): number` and `checkReviewDispatch(input: { unverified: boolean; owed: string[]; verifyLine: string; rounds: number }): GuardDecision | undefined`
 
-- [ ] Write failing tests: `branchRounds` counts distinct `promptId`s of non-Yes records on commits in `<anchor>..HEAD` newer than the newest `Yes`/`Waived` there (two prompts → 2; two parallel reviewers in one prompt → 1; a Yes after them → 0); `checkReviewDispatch` → `block` naming every owed command and the verify line when `unverified`; `confirm` with "two review rounds without Yes" when `rounds >= 2`; `undefined` otherwise; block wins over confirm
-- [ ] Run → FAIL on the assertions
-- [ ] Implement both functions (pure decision; `branchRounds` reads records and `git rev-list`)
-- [ ] Run both suites → PASS; `cmp` the copies
-- [ ] Commit `feat(review-gate): decide reviewer dispatch`
+- [x] Write failing tests: `branchRounds` counts distinct `promptId`s of non-Yes records on commits in `<anchor>..HEAD` newer than the newest `Yes`/`Waived` there (two prompts → 2; two parallel reviewers in one prompt → 1; a Yes after them → 0); `checkReviewDispatch` → `block` naming every owed command and the verify line when `unverified`; `confirm` with "two review rounds without Yes" when `rounds >= 2`; `undefined` otherwise; block wins over confirm
+- [x] Run → FAIL on the assertions
+- [x] Implement both functions (pure decision; `branchRounds` reads records and `git rev-list`)
+- [x] Run both suites → PASS; `cmp` the copies
+- [x] Commit `feat(review-gate): decide reviewer dispatch`
 
 ### Task 4: Claude wiring
 
@@ -199,3 +199,6 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Ruling: carry candidates are capped at five (`MAX_CARRY`) rather than counted against the chain budget — at most ~12 git calls — cost if wrong: a slow guard call on a huge repository.
 - Note: hunk headings (the enclosing function line) stay in the identity; mutation with `-U0` alone did not break the context test, `-U0` plus dropped headings did. The no-carry and binary tests passed before the change (guards); their mutations (binary ids dropped; context and headings dropped) fail them.
 - Task 2: complete (pi 1c3ea7d..23fe68b; verify --only typecheck and test of both editions → PASS)
+- Ruling: `branchRounds` counts distinct (commit, prompt) pairs from HEAD back to the first commit with a passing record, not distinct prompts — an agent that runs round 1, fixes and round 2 in one user prompt would count one round — cost if wrong: none known; a rebase resets the count (old commits leave the walk), accepted since the threat model is a forgotten review, not an adversarial agent.
+- Refactor: `readRecords` (every raw record) is now shared by `readReviews` and `branchRounds`.
+- Task 3: complete (pi 99a0266..88e48e3; verify --only typecheck and test of both editions → PASS)
