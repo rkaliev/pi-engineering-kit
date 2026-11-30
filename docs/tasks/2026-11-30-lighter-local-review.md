@@ -125,11 +125,11 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 **Files:** Modify `reviews.ts` (both) · Test `tests/reviews.test.ts` (both)
 **Interfaces:** `ReviewGateOptions.verifiedAt?: (where: string, sha: string) => boolean` (true when the session's checks passed on content equal to `sha` with a clean tree) · Produces `changeIdentity(where: string, sha: string, anchor: string): string | undefined` and `ReviewRecord.carriedFrom?: string`
 
-- [ ] Write failing tests: `rebased branch keeps its Yes` (Yes on A; `origin/main` moves by an unrelated file; branch rebased to B; `verifiedAt` → true; push of B → allowed, and a record for B with `carriedFrom: A`); `carry needs verified content` (same, `verifiedAt` → false → block listing "run the checks"); `context change needs a new review` (the base edits the line right above the branch's hunk → block); `amend with other content needs a new review`; `rename after Yes needs a new review`. Stub `changeIdentity` returning `undefined`
-- [ ] Run `node --test tests/reviews.test.ts` → expect FAIL on the carry assertions
-- [ ] Implement: `changeIdentity` = `git diff --no-color --no-ext-diff --binary --full-index --no-renames -U1 <merge-base>..<sha>` with `@@ … @@` line numbers stripped, hashed (sha256); in `uncovered`, when no record covers `sha`, take the newest five `Yes` records not on the anchor, and carry the first whose identity equals `sha`'s, only if `options.verifiedAt?.(where, sha)` is true; record `Yes` for `sha` with `base` = merge-base and `carriedFrom`; count the git calls against the existing chain budget
-- [ ] Run both suites → PASS; `cmp` the copies
-- [ ] Commit `feat(review-gate): carry a Yes across a conflict-free rebase`
+- [x] Write failing tests: `rebased branch keeps its Yes` (Yes on A; `origin/main` moves by an unrelated file; branch rebased to B; `verifiedAt` → true; push of B → allowed, and a record for B with `carriedFrom: A`); `carry needs verified content` (same, `verifiedAt` → false → block listing "run the checks"); `context change needs a new review` (the base edits the line right above the branch's hunk → block); `amend with other content needs a new review`; `rename after Yes needs a new review`. Stub `changeIdentity` returning `undefined`
+- [x] Run `node --test tests/reviews.test.ts` → expect FAIL on the carry assertions
+- [x] Implement: `changeIdentity` = `git diff --no-color --no-ext-diff --binary --full-index --no-renames -U1 <merge-base>..<sha>` with `@@ … @@` line numbers stripped, hashed (sha256); in `uncovered`, when no record covers `sha`, take the newest five `Yes` records not on the anchor, and carry the first whose identity equals `sha`'s, only if `options.verifiedAt?.(where, sha)` is true; record `Yes` for `sha` with `base` = merge-base and `carriedFrom`; count the git calls against the existing chain budget
+- [x] Run both suites → PASS; `cmp` the copies
+- [x] Commit `feat(review-gate): carry a Yes across a conflict-free rebase`
 
 ### Task 3: reviewer dispatch decision
 
@@ -194,3 +194,8 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Ruling: review-log shows the waiver through its stored report ("Waived by the user with the waive-review command…") under the existing `## Reviewer run <run> — <verdict>` line, instead of a special case in the script — one source of the text — cost if wrong: a one-line script change.
 - Note: the `parseReview` assertion of the Task 1 round-count test passed before the change (a regression guard); its RED driver is `roundNumber`.
 - Task 1: complete (pi ac58efc..d06c42f; verify --only typecheck and test of both editions → PASS, reviews.test.ts 122/122)
+- Ruling: change identity drops `index` lines (text blob ids) and adds each binary file's new blob id, instead of `--binary --full-index` — with blob ids a base that changed another part of a file the branch changes would block every carry — cost if wrong: a binary change whose blob id matches but mode differs (mode lines stay in the diff, so none known).
+- Ruling: the carried record names the reviewed commit in its stored report ("Yes carried from <sha>…"), not a new `carriedFrom` field — review-log already prints reports — cost if wrong: a field added later.
+- Ruling: carry candidates are capped at five (`MAX_CARRY`) rather than counted against the chain budget — at most ~12 git calls — cost if wrong: a slow guard call on a huge repository.
+- Note: hunk headings (the enclosing function line) stay in the identity; mutation with `-U0` alone did not break the context test, `-U0` plus dropped headings did. The no-carry and binary tests passed before the change (guards); their mutations (binary ids dropped; context and headings dropped) fail them.
+- Task 2: complete (pi 1c3ea7d..23fe68b; verify --only typecheck and test of both editions → PASS)
