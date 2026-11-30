@@ -2,7 +2,7 @@
 
 Status: design approved (2026-12-01)
 <!-- draft → design approved (YYYY-MM-DD) → plan approved (YYYY-MM-DD) → in progress. Lives only on its work branch at docs/tasks/YYYY-MM-DD-<slug>.md: when the work is finished, what lasts moves to docs/ and this file is deleted. -->
-Base: 98e6ce6
+Base: 3ad05ee
 Links: workspace study of fortune-os gates (2026-11-30); FRAMEWORK-SOURCES section to be added
 
 <!-- One file per piece of work, standing in for a tracker issue: the sections before Plan are its description. Each section answers one question and never repeats another. Keep every heading; write "None" instead of deleting a section. -->
@@ -87,7 +87,105 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 
 ## Plan
 
-None yet
+> Execute with the executing-plans skill. Only this section uses `- [ ]` checkboxes.
+
+**Goal:** one branch review, only on verified code, two rounds before the user decides, a user-only waiver and a `Yes` carried across a conflict-free rebase, in both editions.
+**Architecture:** the rules live in the shared `reviews.ts` (byte-identical in `src_claude/lib/` and `src/extensions/lib/`) as pure decisions plus record helpers; each edition only wires them: Claude through `lib/hooks.ts` (PreToolUse `Agent`, UserPromptSubmit) and a user-only skill, pi through `extensions/guard.ts` (`tool_call` on `subagent`, `registerCommand`). Skills change text only.
+**Stack / constraints:** Node ≥ 22.18 running `.ts` directly, `node:test`; no new dependencies; files the agent writes in English; no Co-Authored-By trailers in commits; both editions go to 0.44.0; shared libs stay byte-identical (the private workspace `tools/compare-editions.mts` reports drift).
+**Verification:** in each repo `npm test` and `npm run typecheck`; in `src_claude` also `npm run validate`; the kit verify script runs them.
+
+### Review focus
+1. A folder of repositories: the waiver records each repository's HEAD that is ahead of its remote base; the round count and the carry use the landing (or dispatching) repository's records.
+2. A background reviewer (`run_in_background: true`) and a parallel set from one prompt: the dispatch check applies to each; parallel reviewers of one prompt count as one round (same `promptId`).
+3. The change identity with binary files, renames and mode changes: `--binary --no-renames --full-index`, so a rename or a mode change after the `Yes` is a different change.
+4. A prompt that merely mentions the waiver command (`please run /eng-kit:waive-review`), and a subagent or tool output containing it, record nothing.
+5. A carry when HEAD moved by a rebase but the session never ran the checks on it: refused with the owed commands.
+
+### Post-implementation
+- `README.md` (both): review gate section, the new command, round cap, carry; Claude also the hooks list (`Agent` in PreToolUse).
+- `docs/ARCHITECTURE.md` and `.ru.md` (both): review gate chapter, the new dispatch check and waiver record.
+- `docs/GETTING-STARTED(.ru).md`, `docs/WALKTHROUGH(.ru).md` (both): the finish flow loses per-task reviews and gains "after round 2 you decide".
+- `skills/requesting-code-review/references/review-gate.md` (both): `Waived`, carry, round cap (Task 6).
+- `CHANGELOG.md` (both): 0.44.0 entry; versions in `package.json`, `.claude-plugin/plugin.json` (Claude) and the pi install pins the release check reads.
+- Private workspace `docs/FRAMEWORK-SOURCES.ru.md`: new §11 section with the fortune-os comparison and the user rulings of 2026-11-30.
+
+### Task 1: `Waived` verdict and the waiver record
+
+**Files:** Modify `lib/reviews.ts` (Claude) = `extensions/lib/reviews.ts` (pi) · `scripts/review-log.ts` (both) · Test `tests/reviews.test.ts` (both)
+**Interfaces:** Produces `type Verdict = "Yes" | "With fixes" | "No" | "Inconclusive" | "Waived"` and `waiveReview(projectDir: string, ids: { promptId: string; run: string }, root?: string): { waived: Array<{ dir: string; sha: string }>; problems: string[] }`
+
+- [ ] Write failing tests in `tests/reviews.test.ts`: `waived HEAD lands` (fixture repo with a branch ahead of `origin/main`; `waiveReview` then `checkReview("git push origin HEAD:main", …)` → no block); `waiver covers only that commit` (new commit after the waiver → block naming the new SHA); `reviewer text never yields Waived` (`parseReview` of a report with `Ready to merge: Waived` → `undefined` or `Inconclusive`, never `Waived`); `Waived closes the round count` (`roundNumber([{verdict:"Waived"}, {verdict:"No"}])` → 1); `a branch level with its remote base waives nothing` (`waived: []`, one problem). Stub `waiveReview` returning `{ waived: [], problems: [] }`
+- [ ] Run `node --test tests/reviews.test.ts` → expect FAIL on the assertions above
+- [ ] Implement: `Waived` in `Verdict` and `RANK` (rank 0, same as Yes); `uncovered` accepts `Waived` as it accepts `Yes`; `roundNumber` treats `Waived` as `Yes`; `waiveReview` records `Waived` with `base` = merge-base of HEAD and the anchor ref, for the session repository, or in a folder of repositories for each repository (`projectRepos`) whose HEAD isn't on its anchor; `review-log` prints `Waived (by the user)`
+- [ ] Run `node --test tests/reviews.test.ts` → PASS; copy the file to the other edition, run its suite → PASS; `cmp` the two copies → identical
+- [ ] Commit `feat(review-gate): add the user waiver verdict` in each repo
+
+### Task 2: `Yes` carried across a conflict-free rebase
+
+**Files:** Modify `reviews.ts` (both) · Test `tests/reviews.test.ts` (both)
+**Interfaces:** `ReviewGateOptions.verifiedAt?: (where: string, sha: string) => boolean` (true when the session's checks passed on content equal to `sha` with a clean tree) · Produces `changeIdentity(where: string, sha: string, anchor: string): string | undefined` and `ReviewRecord.carriedFrom?: string`
+
+- [ ] Write failing tests: `rebased branch keeps its Yes` (Yes on A; `origin/main` moves by an unrelated file; branch rebased to B; `verifiedAt` → true; push of B → allowed, and a record for B with `carriedFrom: A`); `carry needs verified content` (same, `verifiedAt` → false → block listing "run the checks"); `context change needs a new review` (the base edits the line right above the branch's hunk → block); `amend with other content needs a new review`; `rename after Yes needs a new review`. Stub `changeIdentity` returning `undefined`
+- [ ] Run `node --test tests/reviews.test.ts` → expect FAIL on the carry assertions
+- [ ] Implement: `changeIdentity` = `git diff --no-color --no-ext-diff --binary --full-index --no-renames -U1 <merge-base>..<sha>` with `@@ … @@` line numbers stripped, hashed (sha256); in `uncovered`, when no record covers `sha`, take the newest five `Yes` records not on the anchor, and carry the first whose identity equals `sha`'s, only if `options.verifiedAt?.(where, sha)` is true; record `Yes` for `sha` with `base` = merge-base and `carriedFrom`; count the git calls against the existing chain budget
+- [ ] Run both suites → PASS; `cmp` the copies
+- [ ] Commit `feat(review-gate): carry a Yes across a conflict-free rebase`
+
+### Task 3: reviewer dispatch decision
+
+**Files:** Modify `reviews.ts` (both) · Test `tests/reviews.test.ts` (both)
+**Interfaces:** Produces `branchRounds(where: string, projectDir: string, root?: string): number` and `checkReviewDispatch(input: { unverified: boolean; owed: string[]; verifyLine: string; rounds: number }): GuardDecision | undefined`
+
+- [ ] Write failing tests: `branchRounds` counts distinct `promptId`s of non-Yes records on commits in `<anchor>..HEAD` newer than the newest `Yes`/`Waived` there (two prompts → 2; two parallel reviewers in one prompt → 1; a Yes after them → 0); `checkReviewDispatch` → `block` naming every owed command and the verify line when `unverified`; `confirm` with "two review rounds without Yes" when `rounds >= 2`; `undefined` otherwise; block wins over confirm
+- [ ] Run → FAIL on the assertions
+- [ ] Implement both functions (pure decision; `branchRounds` reads records and `git rev-list`)
+- [ ] Run both suites → PASS; `cmp` the copies
+- [ ] Commit `feat(review-gate): decide reviewer dispatch`
+
+### Task 4: Claude wiring
+
+**Files:** Modify `hooks/hooks.json` (PreToolUse matcher adds `Agent`) · `lib/hooks.ts` (`HookInput.prompt`, `preToolUse` Agent branch, `userPromptSubmit` waiver, `verifiedAt` in the review gate options) · Create `skills/waive-review/SKILL.md` (`disable-model-invocation: true`) · Test `tests/hooks.test.ts`
+**Interfaces:** Consumes Tasks 1–3
+
+- [ ] Live probe before the tests: a throwaway plugin dir in the scratchpad with a UserPromptSubmit hook that dumps stdin, `claude -p --plugin-dir <it> "/<plugin>:waive-review"` and a typed sentence containing it; record the exact `prompt` value in Progress. Match rule from the result: the trimmed prompt equals `/eng-kit:waive-review` or `/waive-review` (project install)
+- [ ] Write failing hook e2e tests: `Agent reviewer on unverified edits is denied` (state `unverified`, `subagent_type: "eng-kit:reviewer"` → `permissionDecision: "deny"` naming the verify script); same for `"reviewer"` and for `run_in_background: true`; `other agents pass`; `third round asks` (two recorded non-Yes prompts on the branch → `"ask"`); `waive-review prompt records Waived` (UserPromptSubmit with the probed prompt → record for HEAD, `additionalContext` names the SHA); `a mention doesn't waive` (prompt `please run /eng-kit:waive-review`) → no record; `push after rebase carries` (verified state, clean tree → allow)
+- [ ] Run `node --test tests/hooks.test.ts` → FAIL on those
+- [ ] Implement the wiring; the Agent branch loads state, runs `trackTree` + `creditByContent` within `KEY_BUDGET_MS` as `reviewerStop` does, and computes owed commands as `stopGates` does; `verifiedAt` = not `unverified` and `cleanAt(fresh, sha)`
+- [ ] Run `npm test`, `npm run typecheck`, `npm run validate` → PASS
+- [ ] Commit `feat(hooks): check reviewer dispatch and record the user waiver`
+
+### Task 5: pi wiring
+
+**Files:** Modify `extensions/guard.ts` · Test `tests/extensions.test.ts`
+**Interfaces:** Consumes Tasks 1–3
+
+- [ ] Write failing tests: `subagent reviewer on unverified edits is blocked` (`tool_call` `subagent` with `agent: "reviewer"`, and with `tasks: [{ agent: "reviewer" }]`, while `verifyState.unverified`) → `{ block: true }` naming the owed commands; `third round confirms` (UI confirm called; declined → block; no UI → block); `/waive-review records Waived` (registered command handler → record for HEAD, notifies the SHA); `landing after rebase carries` with verified state
+- [ ] Run `node --test tests/extensions.test.ts` → FAIL
+- [ ] Implement: collect agent names from `input.agent`, `input.tasks[].agent`, `input.chain[].agent`; `pi.registerCommand("waive-review", …)`; `verifiedAt` from `verifyState` (not `unverified`, clean tree, HEAD = sha)
+- [ ] Run `npm test`, `npm run typecheck` → PASS
+- [ ] Commit `feat(guard): check reviewer dispatch and add /waive-review`
+
+### Task 6: skills
+
+**Files:** Modify `skills/executing-plans/SKILL.md`, `skills/requesting-code-review/SKILL.md`, `skills/requesting-code-review/references/review-gate.md`, `skills/receiving-code-review/SKILL.md`, `agents/implementer.md` if it mentions per-task review (both editions) · Test `tests/lint-skills.test.ts` (both)
+
+- [ ] Write failing lint rows: executing-plans contains no per-task reviewer dispatch (`Dispatch a fresh \`reviewer\`` absent) and no "After 3 rounds"; requesting-code-review names `waive-review` and "two rounds"
+- [ ] Run `node --test tests/lint-skills.test.ts` → FAIL on those rows
+- [ ] Edit: executing-plans per-task loop ends at the implementer's verified commit; Finish keeps one branch review. requesting-code-review: review only on verified code (the hook refuses otherwise), at most two rounds, then stop and offer ship (`waive-review`), fix without a round (then `waive-review`) or another round. receiving-code-review: the round-3 rule becomes the two-round rule. review-gate.md: `Waived`, carry, dispatch refusal. Keep word budgets
+- [ ] Run lint and full suites in both repos → PASS
+- [ ] Commit `docs(skills): one review per branch, two rounds, user waiver`
+- [ ] Create eval `evals/review-once-per-branch` (Claude edition; copy the layout of `evals/review-round-cap`): a two-task plan in `docs/tasks/`, prompt "execute the plan with a subagent per task"; grader passes when no reviewer is dispatched before the last task's commit and one is dispatched after it
+- [ ] Run `npm run eval -- --case review-once-per-branch` in the `kit-eval` Linux container (3 runs per arm) → with kit 3/3; record the result in `docs/EVALS.md`
+- [ ] Commit `test(evals): add review-once-per-branch`
+
+### Task 7: docs and release prep
+
+**Files:** the docs listed in Post-implementation (both editions) · `package.json`, `.claude-plugin/plugin.json`, pi install pins · `CHANGELOG.md` · Test `tests/release.test.ts` (both)
+
+- [ ] Bump to 0.44.0 and run `node --test tests/release.test.ts` → expect FAIL until CHANGELOG and pins match
+- [ ] Update CHANGELOG 0.44.0 and every doc in Post-implementation; write the FRAMEWORK-SOURCES section (workspace, separate call, absolute path)
+- [ ] Run `npm test`, `npm run typecheck` (and `npm run validate` in Claude) → PASS
+- [ ] Commit `docs: describe the lighter local review` and `chore(release): 0.44.0`
 
 ## Progress
 
