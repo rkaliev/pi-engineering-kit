@@ -516,7 +516,7 @@ export interface DispatchState {
 	unverified: boolean;
 	/** The checks the edits owe. */
 	owed: string[];
-	/** How to run them: the kit verify script line. */
+	/** How to run them, as a phrase: "`node <kit>/scripts/verify.ts` as a command of its own", "the run_verification tool". */
 	verifyLine: string;
 	/** `branchRounds` of the branch under review. */
 	rounds: number;
@@ -527,7 +527,7 @@ export function checkReviewDispatch(state: DispatchState): GuardDecision | undef
 	if (state.unverified && state.owed.length > 0) {
 		return {
 			action: "block",
-			reason: `The reviewer runs only on verified code, and these checks haven't passed on the current edits: ${state.owed.map((c) => `\`${c}\``).join(", ")}. Run \`${state.verifyLine}\` as a command of its own, then dispatch the review.`,
+			reason: `The reviewer runs only on verified code, and these checks haven't passed on the current edits: ${state.owed.map((c) => `\`${c}\``).join(", ")}. Run ${state.verifyLine}, then dispatch the review.`,
 		};
 	}
 	if (state.rounds >= MAX_ROUNDS) {

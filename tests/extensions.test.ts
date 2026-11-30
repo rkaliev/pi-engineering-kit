@@ -2685,3 +2685,86 @@ test("review gate: a file hidden while the reviewer ran isn't credited by conten
 	assert.equal(verifyState.unverified, true);
 	assert.equal((await g.emit("tool_call", { toolName: "bash", input: { command: "gh pr create --fill" } }, c))?.block, true);
 });
+
+/** A repository on a work branch with one commit and `npm test` as its check, with the guard loaded on its own stores. */
+function reviewRepo() {
+	const dir = project({ "README.md": "x\n", ".pi/verify.json": JSON.stringify({ commands: ["npm test"] }) });
+	const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout.trim();
+	git("init", "-q", "-b", "main");
+	git("config", "user.email", "t@example.com");
+	git("config", "user.name", "t");
+	git("add", "-A");
+	git("commit", "-qm", "init");
+	git("switch", "-qc", "feat/a");
+	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+	git("add", "-A");
+	git("commit", "-qm", "feat: a");
+	const g = fakePi();
+	guard(g.pi, { reviewsRoot: mkdtempSync(join(tmpdir(), "guard-reviews-")) });
+	const reviewer = (input: Record<string, unknown>, c = ctx(dir)) => g.emit("tool_call", { toolName: "subagent", toolCallId: `s${Math.random()}`, input }, c);
+	const verdict = (sha: string, v: string, base: string) => `Reviewed BASE: ${base}\nReviewed HEAD: ${sha}\nReady to merge: ${v}`;
+	const reviewed = async (sha: string, v: string, base: string) => {
+		await g.emit("input", { text: "review", source: "interactive" }, ctx(dir));
+		await g.emit("tool_result", { toolName: "subagent", toolCallId: `r${Math.random()}`, input: {}, content: [], details: { mode: "single", results: [{ agent: "reviewer", exitCode: 0, finalOutput: verdict(sha, v, base) }] }, isError: false }, ctx(dir));
+	};
+	const pr = (c = ctx(dir)) => g.emit("tool_call", { toolName: "bash", input: { command: "gh pr create --fill" } }, c);
+	return { dir, git, g, reviewer, reviewed, pr };
+}
+
+test("review dispatch: a reviewer subagent doesn't start on unverified edits; other agents do", async () => {
+	const r = reviewRepo();
+	verifyState.unverified = true;
+	for (const input of [{ agent: "reviewer", task: "review" }, { tasks: [{ agent: "scout", task: "x" }, { agent: "reviewer", task: "y" }] }, { chain: [{ agent: "reviewer", task: "z" }] }]) {
+		const blocked = await r.reviewer(input);
+		assert.equal(blocked?.block, true, JSON.stringify(input));
+		assert.match(blocked.reason, /`npm test`.*run_verification/);
+	}
+	assert.equal(await r.reviewer({ agent: "scout", task: "look" }), undefined, "other agents aren't the review");
+	verifyState.unverified = false;
+	assert.equal(await r.reviewer({ agent: "reviewer", task: "review" }), undefined, "verified: the review starts");
+});
+
+test("review dispatch: a third round without a Yes asks the user", async () => {
+	const r = reviewRepo();
+	const main = r.git("rev-parse", "main");
+	const head = r.git("rev-parse", "HEAD");
+	await r.reviewed(head, "No", main);
+	writeFileSync(join(r.dir, "a.ts"), "export const a = 2;\n");
+	r.git("commit", "-qam", "fix");
+	await r.reviewed(r.git("rev-parse", "HEAD"), "With fixes", head);
+	const declined = ctx(r.dir, { confirm: false });
+	assert.equal((await r.reviewer({ agent: "reviewer", task: "review" }, declined))?.block, true);
+	assert.match(declined.asked[0]!, /two review rounds without a Yes/);
+	assert.equal(await r.reviewer({ agent: "reviewer", task: "review" }, ctx(r.dir, { confirm: true })), undefined, "the user allows another round");
+	assert.equal((await r.reviewer({ agent: "reviewer", task: "review" }, ctx(r.dir, { hasUI: false })))?.block, true, "no UI: blocked");
+});
+
+test("/waive-review records a waiver for HEAD, which lands that commit only", async () => {
+	const r = reviewRepo();
+	assert.equal((await r.pr())?.block, true);
+	const c = ctx(r.dir);
+	await r.g.commands.get("waive-review").handler("", c);
+	assert.match(c.notes.join("\n"), new RegExp(`Waived.*${r.git("rev-parse", "HEAD").slice(0, 7)}`));
+	assert.equal(await r.pr(), undefined, "the waived commit lands");
+	writeFileSync(join(r.dir, "b.ts"), "export const b = 1;\n");
+	r.git("add", "-A");
+	r.git("commit", "-qm", "b");
+	assert.equal((await r.pr())?.block, true, "the next commit isn't waived");
+});
+
+test("review gate: a Yes carries to a conflict-free rebase only on verified content", async () => {
+	const r = reviewRepo();
+	await r.reviewed(r.git("rev-parse", "HEAD"), "Yes", r.git("rev-parse", "main"));
+	r.git("switch", "-q", "main");
+	writeFileSync(join(r.dir, "other.ts"), "export const other = 1;\n");
+	r.git("add", "-A");
+	r.git("commit", "-qm", "other");
+	r.git("switch", "-q", "feat/a");
+	r.git("rebase", "-q", "main");
+	verifyState.unverified = true;
+	const asked = ctx(r.dir, { confirm: false });
+	assert.equal((await r.pr(asked))?.block, true);
+	assert.match(asked.asked[0]!, /same change as .*run the checks/);
+	verifyState.unverified = false;
+	assert.equal(await r.pr(), undefined, "verified: the Yes carries");
+});
