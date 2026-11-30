@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { slowGit } from "./slow-git.ts";
-import { checkGateFiles, checkReview, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
+import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
 import { blankQuoted, quotedComments, segmentFolders, stripRedirects } from "../extensions/lib/shell.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -1790,4 +1790,37 @@ test("a Yes doesn't carry when a binary file changed after it", () => {
 	writeFileSync(join(r.dir, "logo.png"), Buffer.from([0, 1, 2, 3, 0, 254]));
 	r.git("commit", "-qam", "logo", "--amend");
 	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block");
+});
+
+test("branchRounds counts the review rounds since the branch's last passing verdict", () => {
+	const r = repo();
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 0);
+	r.review(report(r.head, "No", r.base), "p1", "r1");
+	r.review(report(r.head, "With fixes", r.base), "p1", "r2");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 1, "parallel reviewers of one prompt are one round");
+	const fixed = r.commit({ "src/a.ts": "export const a = 2;\n" });
+	r.review(report(fixed, "With fixes", r.head), "p1", "r3");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 2, "a later round in the same prompt still counts");
+	const again = r.commit({ "src/a.ts": "export const a = 3;\n" });
+	r.review(report(again, "Yes", fixed), "p2");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 0, "a Yes closes the count");
+	const more = r.commit({ "src/a.ts": "export const a = 4;\n" });
+	r.review(report(more, "No", again), "p3");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 1);
+	waiveReview(r.dir, WAIVER, r.root);
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 0, "so does the user's waiver");
+});
+
+test("checkReviewDispatch refuses a review of unverified edits and asks before a third round", () => {
+	const owed = { unverified: true, owed: ["npm test", "npm run lint"], verifyLine: "node kit/scripts/verify.ts", rounds: 0 };
+	const blocked = checkReviewDispatch(owed);
+	assert.equal(blocked?.action, "block");
+	assert.match(blocked!.reason!, /npm test.*npm run lint/);
+	assert.match(blocked!.reason!, /node kit\/scripts\/verify\.ts/);
+	assert.equal(checkReviewDispatch({ ...owed, rounds: 2 })?.action, "block", "unverified wins over the round question");
+	const third = checkReviewDispatch({ ...owed, unverified: false, rounds: 2 });
+	assert.equal(third?.action, "confirm");
+	assert.match(third!.reason!, /two review rounds without a Yes.*waive-review/s);
+	assert.equal(checkReviewDispatch({ ...owed, unverified: false, rounds: 1 }), undefined);
+	assert.equal(checkReviewDispatch({ ...owed, owed: [], rounds: 0 }), undefined, "nothing owed: nothing to run first");
 });

@@ -293,21 +293,21 @@ function here(projectDir: string): string {
 	return kind === "workspace" ? `any repository here (${repos.join(", ")})` : "this repository";
 }
 
-/** Recorded rounds per reviewed SHA, newest first: the latest prompt's reviews combined to the worst verdict. */
-export function readReviews(projectDir: string, root?: string): ReviewRound[] {
+/** Every verdict record in the project's store, one per reviewer run. */
+function readRecords(projectDir: string, root?: string): ReviewRecord[] {
 	const dir = reviewsDir(projectDir, root);
-	let names: string[];
 	try {
 		if (!ownDir(dir)) return [];
-		names = readdirSync(dir).filter((n) => n.endsWith(".json"));
+		return readdirSync(dir).filter((n) => n.endsWith(".json")).flatMap((name) => readRecord(join(dir, name)) ?? []);
 	} catch {
 		return [];
 	}
+}
+
+/** Recorded rounds per reviewed SHA, newest first: the latest prompt's reviews combined to the worst verdict. */
+export function readReviews(projectDir: string, root?: string): ReviewRound[] {
 	const bySha = new Map<string, ReviewRecord[]>();
-	for (const name of names) {
-		const record = readRecord(join(dir, name));
-		if (record) bySha.set(record.sha, [...(bySha.get(record.sha) ?? []), record]);
-	}
+	for (const record of readRecords(projectDir, root)) bySha.set(record.sha, [...(bySha.get(record.sha) ?? []), record]);
 	const combined: ReviewRound[] = [];
 	for (const records of bySha.values()) {
 		const latest = records.reduce((a, b) => (b.at > a.at ? b : a));
@@ -488,6 +488,55 @@ export function reviewChain(projectDir: string, sha: string, root?: string): Arr
 export function roundNumber(chain: Array<{ verdict: Verdict }>): number {
 	const yes = chain.findIndex((r) => passes(r.verdict));
 	return (yes === -1 ? chain.length : yes) + 1;
+}
+
+/**
+ * The review rounds since the branch's last passing verdict (a Yes, a carried Yes or the user's waiver): from HEAD back
+ * to that commit, or to the remote base, each reviewed commit counts once per prompt that reviewed it, so parallel
+ * reviewers are one round and a later round in the same prompt is another.
+ */
+export function branchRounds(where: string, projectDir: string, root?: string): number {
+	const base = baseBranch(where);
+	if (base === undefined) return 0;
+	const commits = lines(git(where, ["rev-list", `--max-count=${MAX_ROUND_COMMITS}`, "HEAD", `^${anchorRef(where, "origin", base)}`]));
+	const bySha = new Map<string, ReviewRecord[]>();
+	for (const record of readRecords(storeFor(projectDir, where, "verdicts"), root)) bySha.set(record.sha, [...(bySha.get(record.sha) ?? []), record]);
+	const rounds = new Set<string>();
+	for (const sha of commits) {
+		const records = bySha.get(sha) ?? [];
+		if (records.some((r) => passes(r.verdict))) break;
+		for (const r of records) rounds.add(`${sha}\0${r.promptId}`);
+	}
+	return rounds.size;
+}
+
+/** What `checkReviewDispatch` weighs before a kit reviewer runs. */
+export interface DispatchState {
+	/** Edits since the last passing run of the checks. */
+	unverified: boolean;
+	/** The checks the edits owe. */
+	owed: string[];
+	/** How to run them: the kit verify script line. */
+	verifyLine: string;
+	/** `branchRounds` of the branch under review. */
+	rounds: number;
+}
+
+/** Before a kit reviewer runs: refuse a review of unverified edits, and ask the user before a third round without a Yes. */
+export function checkReviewDispatch(state: DispatchState): GuardDecision | undefined {
+	if (state.unverified && state.owed.length > 0) {
+		return {
+			action: "block",
+			reason: `The reviewer runs only on verified code, and these checks haven't passed on the current edits: ${state.owed.map((c) => `\`${c}\``).join(", ")}. Run \`${state.verifyLine}\` as a command of its own, then dispatch the review.`,
+		};
+	}
+	if (state.rounds >= MAX_ROUNDS) {
+		return {
+			action: "confirm",
+			reason: `This branch has had two review rounds without a Yes. The user decides: ship it as it is (they type the waive-review command), fix the open findings without another round (then waive-review), or run another round (allow this call).`,
+		};
+	}
+	return undefined;
 }
 
 /** The highest finding number per prefix (`F`, `S`, `T`, `C`) in the reports of the chain's rounds, so a new finding never reuses an old ID. */
@@ -1012,6 +1061,10 @@ export function changeIdentity(where: string, sha: string, anchor: string): stri
 	return hash(`${text}\0${binary.join("\0")}`);
 }
 
+/** Review rounds a branch gets before the user decides on another one. */
+const MAX_ROUNDS = 2;
+/** Commits of a branch `branchRounds` walks from HEAD. */
+const MAX_ROUND_COMMITS = 200;
 /** Reviewed commits whose Yes may carry to another commit with the same change: the newest few, not yet on the base. */
 const MAX_CARRY = 5;
 
