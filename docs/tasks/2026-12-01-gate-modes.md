@@ -159,8 +159,8 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 **Files:** Modify `lib/reviews.ts` (= pi copy): `ReviewGateOptions.prWithoutYes?: boolean` (landings of kind `pr` and pushes to a PR branch skip the Yes check); new `checkFastLanding(command: string, cwd: string, projectDir: string, options: { fastAt: VerifiedAt; verifyLine: string; workspace?: boolean; powershell?: boolean }): GuardDecision | undefined` · Test `tests/reviews.test.ts` (both)
 **Interfaces:** Consumes `VerifiedAt` (0.44.0) · Produces the two above
 
-- [ ] Write failing tests: with `prWithoutYes`, `gh pr create --fill` and `git push origin feat/a` to a branch with an open PR → no decision; `git push origin feat/a:main` → today's block. `checkFastLanding` with `fastAt` false-y: `git push -u origin feat/a`, `gh pr create --fill`, `git push origin <other-branch>` and `git push origin <sha>:refs/heads/x` → block naming the verify line, and the `fastAt` call receives the pushed commit (the refspec's source, else HEAD; `gh pr create --head x` → `x`); `fastAt` true → none; a command with no push or PR → none; `git push --delete origin x` → none
-- [ ] Run → FAIL; implement on top of `allLandings` and the `targets` parsing; run → PASS in both; `cmp`; commit `feat(review-gate): PRs without a local Yes per mode; a fast push gate`
+- [x] Write failing tests: with `prWithoutYes`, `gh pr create --fill` and `git push origin feat/a` to a branch with an open PR → no decision; `git push origin feat/a:main` → today's block. `checkFastLanding` with `fastAt` false-y: `git push -u origin feat/a`, `gh pr create --fill`, `git push origin <other-branch>` and `git push origin <sha>:refs/heads/x` → block naming the verify line, and the `fastAt` call receives the pushed commit (the refspec's source, else HEAD; `gh pr create --head x` → `x`); `fastAt` true → none; a command with no push or PR → none; `git push --delete origin x` → none
+- [x] Run → FAIL; implement on top of `allLandings` and the `targets` parsing; run → PASS in both; `cmp`; commit `feat(review-gate): PRs without a local Yes per mode; a fast push gate`
 
 ### Task 6: Claude wiring
 
@@ -217,3 +217,7 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 - Ruling: the watcher script reads the modes from the guard.json of the folder of repositories it sits in when that folder has one, else from the repository (`projectModes`) — it knows only `--repo`, and modes are the session folder's — cost if wrong: a workspace whose session folder has no guard.json while the repository has one uses the repository's.
 - Ruling: `watch()` asks `yesFor(head)` on each poll instead of taking one `yesOnHead`, since the head can move during a watch; a waiver (`Waived`) on the head settles the local review too.
 - Task 4: complete (pi 7168356..aed3506; pr-watch tests 68/68 Claude, 73 with the tool tests in pi; verify --only typecheck and test of both editions → PASS)
+- Ruling: `checkFastLanding` treats a `cannot` result (no commands, no fingerprint) as nothing to check, so the push passes; the hooks tell the user once (Task 6/7) — cost if wrong: under `checks: ci` without commands nothing is checked locally, which is the verify gate's rule too.
+- Ruling: `git push --all`/`--mirror`-style pushes are checked by HEAD only — cost if wrong: another branch pushed alongside isn't fast-checked (CI still runs).
+- Note: the first draft of the new test computed its expected commit from the command text and failed for the wrong reason; fixed to explicit pairs before the implementation passed.
+- Task 5: complete (pi 00af1aa..f86b1c4; reviews.test.ts 141/141 in pi; verify --only typecheck and test of both editions → PASS)
