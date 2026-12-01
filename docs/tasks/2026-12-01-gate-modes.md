@@ -1,6 +1,6 @@
 # Gate modes for projects with CI and a server reviewer
 
-Status: design approved (2026-12-01)
+Status: plan approved (2026-12-01)
 <!-- draft → design approved (YYYY-MM-DD) → plan approved (YYYY-MM-DD) → in progress. Lives only on its work branch at docs/tasks/YYYY-MM-DD-<slug>.md: when the work is finished, what lasts moves to docs/ and this file is deleted. -->
 Base: 98dec66
 Links: workspace study of fortune-os gates (2026-11-30); 0.44.0 task (lighter local review, released); FRAMEWORK-SOURCES §11.58
