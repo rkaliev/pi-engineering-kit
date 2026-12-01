@@ -135,8 +135,8 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 **Files:** Modify `lib/patterns.ts` (GuardConfig: `checks?`, `review?`, `reviewCheck?`), `lib/hooks.ts` (`loadGuardConfig` → `modes`), `lib/commands.ts` (VerifyConfig `fast?: unknown`; `resolveVerifyCommands` returns `fast`) · pi: `extensions/lib/patterns.ts`, `extensions/guard.ts` `loadConfig`, `extensions/lib/commands.ts` · Test `tests/hooks.test.ts`, `tests/commands.test.ts` / pi `tests/extensions.test.ts`, `tests/commands.test.ts`
 **Interfaces:** Consumes Task 1 · Produces `resolveVerifyCommands(dir, opts) → { commands, fast, … }` and a guard config carrying `checks`, `review`, `reviewCheck`
 
-- [ ] Write failing tests: a guard.json `{"checks":"ci","review":"server","reviewCheck":"AI review"}` loads those values; `{"checks":"x"}` loads `local` and the hook's warning names `checks`; a verify.json with `fast` returns it, without it `fast` equals `commands`
-- [ ] Run → FAIL; implement (warnings join the existing guard warnings); run → PASS, full suites; commit `feat(config): read the gate modes and the fast list`
+- [x] Write failing tests: a guard.json `{"checks":"ci","review":"server","reviewCheck":"AI review"}` loads those values; `{"checks":"x"}` loads `local` and the hook's warning names `checks`; a verify.json with `fast` returns it, without it `fast` equals `commands`
+- [x] Run → FAIL; implement (warnings join the existing guard warnings); run → PASS, full suites; commit `feat(config): read the gate modes and the fast list`
 
 ### Task 3: PR state and the watcher's review condition
 
@@ -207,3 +207,7 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 - Baseline (2026-12-01): full kit verify, 6/6 PASS.
 - Drift: none (plan written at this HEAD). Pre-flight: the Interfaces of Tasks 1–8 agree.
 - Task 1: complete (pi 762c19d..6bec5be; modes.test.ts 6/6 in both; verify --only typecheck and test of both editions → PASS)
+- Ruling: the fast list comes from a new `resolveFastCommands(cwd, commands)` beside `resolveVerifyCommands`, which keeps its result shape — existing tests compare that result with deepEqual — cost if wrong: one more call at each use.
+- Ruling: pi reads `checks`/`review`/`reviewCheck` only in a trusted project (else `local`), as it does `allow` and `reviewGate` — the modes loosen the gates — cost if wrong: an untrusted project keeps the strict gates.
+- Note: an invalid mode is reported on every guard call, as invalid regexes in the same file already are.
+- Task 2: complete (pi 8b70116..37c12e3; verify --only typecheck and test of both editions → PASS)
