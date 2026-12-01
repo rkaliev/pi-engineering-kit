@@ -153,3 +153,13 @@ test("watch_pr: a repo outside the session folder is refused; another PR gets it
 	assert.match(text(await call(f, { pr: 1 }, { ...ctx, cwd: dir })), /already running/);
 	await until(() => f.sent.length >= 2);
 });
+
+test("watch_pr: a watcher started without pr covers a later call for that repository's PR (round 3, T8)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pr-watch-tool-plain-"));
+	made.push(dir);
+	const f = fakePi();
+	registerPrWatch(f.pi, script(recording(join(dir, "args.json"), 300)));
+	await call(f, {}, { ...ctx, cwd: dir });
+	assert.match(text(await call(f, { pr: 48 }, { ...ctx, cwd: dir })), /already running/);
+	await until(() => f.sent.length >= 1);
+});

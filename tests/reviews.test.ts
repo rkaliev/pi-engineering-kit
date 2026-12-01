@@ -2051,3 +2051,37 @@ test("baseChecks: under checks: ci a Yes lands on the base only once every check
 	assert.equal(r.check("git push origin feat/a:main", { ...options, baseChecks: () => true as const }), undefined);
 	assert.equal(r.check("git push origin feat/a", { ...options, baseChecks: () => "the checks pass on it" }), undefined, "a PR branch isn't the base");
 });
+
+// ---- Round 3 fixes (0.45.0) ----
+
+test("baseChecks: a PR merge isn't a local landing; a local merge into the base is (round 3, T1)", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	const options = { ...OPTIONS, prWithoutYes: true, baseChecks: () => "the checks pass on it" };
+	notePr(r.dir, "t1", "gh pr create --fill", r.dir, r.root);
+	settlePr(r.dir, "t1", true, r.root);
+	const merged = r.check("gh pr merge feat/a --squash", options);
+	assert.doesNotMatch(String(merged?.reason ?? ""), /lands on the base once/, "CI ran on the PR's head");
+	r.git("switch", "-q", "main");
+	const local = r.check("git merge --ff-only feat/a", options);
+	assert.equal(action(local), "block");
+	assert.match(String(local?.reason), /lands on the base once the checks pass on it/);
+});
+
+test("baseChecks: a question joins the waiver's instead of replacing it (round 3, T4)", () => {
+	const r = repo();
+	recordVerdict(r.dir, r.head, "Waived", { promptId: "p1", run: "user-waiver" }, r.root, { base: r.base });
+	const d = r.check("git push origin feat/a:main", { ...OPTIONS, prWithoutYes: true, baseChecks: () => ({ cannot: "no fingerprint" }) });
+	assert.equal(action(d), "confirm");
+	assert.match(String(d?.reason), /waived its review/);
+	assert.match(String(d?.reason), /no fingerprint/);
+});
+
+test("sent-commit gate: the difference is named from the repository's top folder, whatever folder the push runs in (round 3, T6)", () => {
+	const r = repo();
+	mkdirSync(join(r.dir, "sub"));
+	writeFileSync(join(r.dir, "scratch.ts"), "x\n");
+	const seen: string[] = [];
+	checkFastLanding("cd sub && git push -u origin feat/a", r.dir, { fastAt: () => "the checks pass on it", verifyLine: "x", keyed: (where: string) => (seen.push(where), true) });
+	assert.deepEqual([...new Set(seen)].map((d) => realpathSync(d)), [realpathSync(r.dir)]);
+});

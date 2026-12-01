@@ -593,7 +593,7 @@ export interface SentCommitOptions {
 /**
  * Under the gate modes: a push or a new PR/MR is refused unless the checks passed on the commit it sends (`fastAt`).
  * A commit, switch or other ref move before the push in the same command hides which commit it sends: the push must
- * run on its own. A source that doesn't resolve is refused, and a check that can't be made asks, naming why.
+ * run on its own. A source that doesn't resolve, and a check that can't be made, ask, naming why.
  */
 export function checkFastLanding(command: string, cwd: string, options: SentCommitOptions): GuardDecision | undefined {
 	return judgeReadings(command, (text) => fastGate(text, cwd, options));
@@ -649,10 +649,12 @@ function fastGate(command: string, cwd: string, options: SentCommitOptions): Gua
 function differs(where: string, sha: string, keyed: (where: string, path: string) => boolean = () => true): string {
 	const head = git(where, ["rev-parse", "--verify", "--quiet", "HEAD"]);
 	if (head !== sha) return ` The checks run on the working tree, which holds ${head ? short(head) : "no commit"}, not ${short(sha)}: check it out first.`;
+	// Porcelain paths are the repository's, from its top folder, whatever folder the push runs in.
+	const top = git(where, ["rev-parse", "--show-toplevel"]) ?? where;
 	const listed = (gitRaw(where, ["status", "--porcelain", "--untracked-files=all"]) ?? "")
 		.split("\n")
 		.map((l) => l.slice(3).trim())
-		.filter((p) => p !== "" && keyed(where, p));
+		.filter((p) => p !== "" && keyed(top, p));
 	if (listed.length === 0) return "";
 	const shown = listed.slice(0, 5).join(", ") + (listed.length > 5 ? `, and ${listed.length - 5} more` : "");
 	return ` The working tree differs from that commit (${shown}), and the checks key the working tree: commit, stash or ignore those first.`;
@@ -836,8 +838,10 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 				if (problem?.kind === "ask") asked.push(problem.text);
 				else if (problem?.kind === "plain") return { action: options.missing, reason: `Review gate: ${problem.text}` };
 				else if (problem) return decision(options.missing, problem.text, options);
-				const checked = options.baseChecks && baseChecked(where, base, ref, remote, options.baseChecks, options.missing);
-				if (checked) return checked;
+				// Only a local landing (a push to the base, a local merge): a PR merge lands the head CI ran on.
+				const checked = options.baseChecks && l.kind !== "pr" ? baseChecked(where, base, ref, remote, options.baseChecks, options.missing) : undefined;
+				if (checked?.action === "confirm") asked.push(checked.reason!.replace(/^Review gate: /, ""));
+				else if (checked) return checked;
 			}
 		}
 	}

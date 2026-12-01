@@ -3035,6 +3035,17 @@ test("checks: ci (pi) — in a folder of repositories the folder's mode judges a
 	const result = await g.emit("tool_call", { toolName: "bash", toolCallId: "w1", input: { command: "cd a && git push -u origin feat/x" } }, c);
 	assert.equal(result?.block, true, "the folder's checks: ci applies to a's push");
 	assert.match(c.asked.join("\n"), /Fast checks/);
+	// a's pushed commit is the one judged (round 3, T3): the fast run in the folder covers it, a new commit in a doesn't.
+	await bashCall(g.emit, ctx(ws), "npm run lint");
+	const after = ctx(ws, { confirm: false });
+	await g.emit("tool_call", { toolName: "bash", toolCallId: "w2", input: { command: "cd a && git push -u origin feat/x" } }, after);
+	assert.doesNotMatch(after.asked.join("\n"), /Fast checks/);
+	writeFileSync(join(a, "x.ts"), "export const x = 1;\n");
+	git("add", "-A");
+	git("commit", "-qm", "x");
+	const again = ctx(ws, { confirm: false });
+	await g.emit("tool_call", { toolName: "bash", toolCallId: "w3", input: { command: "cd a && git push -u origin feat/x" } }, again);
+	assert.match(again.asked.join("\n"), /Fast checks: [0-9a-f]{7} goes to the remote once/);
 });
 
 test("checks: ci (pi) with no commands configured — a push passes, and a note says so once", async () => {

@@ -208,7 +208,9 @@ export function gitlabUnwatched(touched: Array<{ dir: string; branch?: string }>
 		if (remote.status === 0 && /github\.com/i.test(remote.stdout)) return [];
 		// Any pipeline counts (user decision 2026-12-01): branch pipelines show on the merge request too. A push to the base
 		// is the base's own business.
-		if (!existsSync(join(top, ".gitlab-ci.yml")) || (t.branch !== undefined && t.branch === baseOf(top))) return [];
+		// A push that names no branch sends the checkout's own.
+		const branch = t.branch ?? (spawnSync("git", ["-C", top, "branch", "--show-current"], { encoding: "utf8", timeout: 5000 }).stdout ?? "").trim();
+		if (!existsSync(join(top, ".gitlab-ci.yml")) || (branch !== "" && branch === baseOf(top))) return [];
 		return [{ dir: top, branch: t.branch }];
 	});
 }

@@ -425,7 +425,7 @@ test("watch records: a live watcher counts for any head; a stale or pid-less rec
 	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 1, at: now, event: "ready" }, "abc123", alive, now), false, "a final event speaks only for its head");
 });
 
-test("watch records: a symlink planted at the temporary name is not followed", () => {
+test("watch records: a symlink planted at the record's name is replaced, not followed", () => {
 	const repo = mkdtempSync(join(tmpdir(), "watch-link-"));
 	made.push(repo);
 	spawnSync("git", ["init", "-q"], { cwd: repo });
@@ -435,7 +435,8 @@ test("watch records: a symlink planted at the temporary name is not followed", (
 	writeFileSync(victim, "keep\n");
 	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, root);
 	const file = readdirSync(root).find((n) => n.endsWith("-7.json"))!;
-	symlinkSync(victim, join(root, `${file}.${process.pid}.tmp`));
+	rmSync(join(root, file));
+	symlinkSync(victim, join(root, file));
 	writeWatchRecord(repo, { pr: 7, head: "def456", pid: 4242, at: 2 }, root);
 	assert.equal(readFileSync(victim, "utf8"), "keep\n");
 	assert.equal(readWatchRecord(repo, 7, root)?.head, "def456");
@@ -509,8 +510,13 @@ test("watch records: a records folder that is a link is neither written nor read
 	symlinkSync(real, link);
 	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, link);
 	assert.deepEqual(readdirSync(real), [], "nothing written through the link");
-	writeFileSync(join(real, "planted.json"), "{}");
-	assert.equal(readWatchRecord(repo, 7, link), undefined);
+	// The record's own name, as a write to a real folder gives it.
+	const named = mkdtempSync(join(tmpdir(), "watch-own-named-"));
+	made.push(named);
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, named);
+	const file = readdirSync(named).find((n) => n.endsWith("-7.json"))!;
+	writeFileSync(join(real, file), JSON.stringify({ pr: 7, head: "abc123", event: "ready", pid: 1, at: 1 }));
+	assert.equal(readWatchRecord(repo, 7, link), undefined, "a planted record behind a link isn't read");
 });
 
 test("pr-watch script: with --pr it leaves a no-event record before its first read (round 2, Q10)", () => {
@@ -538,4 +544,14 @@ test("gitlabUnwatched: any .gitlab-ci.yml counts; a push to the base doesn't nee
 	writeFileSync(join(repo, ".gitlab-ci.yml"), "test:\n  script:\n    - npm test\n");
 	assert.equal(gitlabUnwatched([{ dir: repo, branch: "feat/x" }], []).length, 1, "branch pipelines count too");
 	assert.equal(gitlabUnwatched([{ dir: repo, branch: "main" }], []).length, 0, "the base");
+});
+
+test("gitlabUnwatched: a push without a branch counts by the checkout's branch (round 3, T5)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "gitlab-plain-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"], ["remote", "add", "origin", "git@gitlab.example.com:o/r.git"]]) spawnSync("git", args, { cwd: repo });
+	writeFileSync(join(repo, ".gitlab-ci.yml"), "test:\n  script:\n    - npm test\n");
+	assert.equal(gitlabUnwatched([{ dir: repo }], []).length, 0, "a plain push on the base");
+	spawnSync("git", ["switch", "-qc", "feat/x"], { cwd: repo });
+	assert.equal(gitlabUnwatched([{ dir: repo }], []).length, 1);
 });
