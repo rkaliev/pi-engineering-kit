@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.45.0
+
+- **Gate modes: `checks` and `review` in `.pi/guard.json`.** Both default to `local`, which keeps every gate as it was, and count only in a trusted project. A project whose CI runs every check on each PR, or that has a reviewer on the server, can make the local loop lighter; landing on the base keeps the review gate's rules in every mode.
+- **`"checks": "ci"`.** The end of a run no longer follows up on unverified edits. A push, `gh pr create` or `glab mr create` asks you (blocked without a UI) until the fast checks (`"fast"` in `.pi/verify.json`, every command by default) passed on the commit it sends, matched by content wherever HEAD is; the reason names `run_verification` with `only` for each. A `reviewer` run starts once the fast checks passed. A PR needs no local `Yes`: the review comes after CI, when the PR watcher reports the new `review-due` event (every check passed on a head without a `Yes`), and `ready` follows the `Yes`.
+- **`"review": "server"`.** A PR needs no local `Yes`, and the watcher's `ready` also needs a submitted review of the head by someone other than the PR author, or a successful check named by `"reviewCheck"`; otherwise it ends `blocked` with `no-review`.
+- **A PR is followed until CI reports.** Under either mode, when the prompt pushed to a PR branch or opened a PR, the end of the run follows up once until a `watch_pr` watcher follows that PR or has reported a final event for its head. The watcher writes a small record per PR in the temp folder for this.
+- **`/kit-init` proposes the modes.** It finds CI that runs on pull requests (a GitHub workflow on `pull_request` or `pull_request_target`, a GitLab pipeline on merge requests) and proposes `"checks": "ci"` and a `fast` list (the linters, type checkers and formatters among the commands) in new files, or names the keys to add to existing ones. It never sets `review: server`.
+- requesting-code-review, git-workflow, verification-before-completion, ci-quality-gates and the `/finish` prompt describe the modes; git-workflow's PR body template moved to `references/pr-body.md`.
+
 ## 0.44.0
 
 - **One review per branch, on verified code.** executing-plans no longer sends a `reviewer` after each plan task in subagent-per-task mode: the whole branch is reviewed once at Finish (writing-plans, `/finish` and git-workflow say the same). The guard blocks a `subagent` call that starts a `reviewer` (single, `tasks` or `chain`) while edits are unverified, naming the checks, instead of recording an `Inconclusive` after the run.
