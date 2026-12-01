@@ -9,7 +9,7 @@ A review in a fresh context catches what the author's context hides. The reviewe
 
 ## When
 
-- **Required:** after finishing a plan (whole branch), before merge or PR, and after each task in subagent-per-task execution.
+- **Required:** once per branch (not per plan task), after finishing a plan, before merge or PR, and only on verified code (the guard refuses it earlier).
 - **Useful:** when stuck, before a risky refactor, and after a tricky bug fix.
 
 ## How
@@ -24,11 +24,11 @@ A review in a fresh context catches what the author's context hides. The reviewe
    - fix Important before proceeding;
    - log Minor (after a `Yes`, in Follow-ups, not a new commit);
    - push back with evidence when the reviewer is wrong.
-   Re-review the fixes (scoped to the new range). When rounds don't converge, stop as receiving-code-review says.
+   Re-review the fixes (scoped to the new range), at most two rounds: then the user ships as is or fixes without a round (by typing `/waive-review`), or allows another round.
 
 ## Review gate
 
-Before a PR/MR, a merge into the base branch, a push to it or a push to the branch of a PR you opened, the guard asks the user unless the reviewer's verdict is `Yes` for exactly the commit being landed, and its range reaches the remote base (directly or through earlier rounds). Any change after the review needs a new one. The guard records the verdict and the report from the `reviewer` run's own lines; you never write them. Run the reviewer in the foreground and land in a command of its own. The rules (why any change needs a new review, how verdicts combine, the waiver) are in `references/review-gate.md`.
+Before a PR/MR, a merge into the base branch, a push to it or a push to the branch of a PR you opened, the guard asks the user unless the reviewer's `Yes` (or the user's waiver) covers exactly the commit being landed and reaches the remote base. The guard records verdicts from the `reviewer` run's own lines; you never write them. Run the reviewer in the foreground and land in a command of its own. The rules (new reviews after changes, rebases, verdicts, rounds, the waiver) are in `references/review-gate.md`.
 
 ## Reviewer rules (they are in the prompt too)
 

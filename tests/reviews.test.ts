@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { slowGit } from "./slow-git.ts";
-import { checkGateFiles, checkReview, checkReviewerCommand, parseReview, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
+import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
 import { blankQuoted, quotedComments, segmentFolders, stripRedirects } from "../extensions/lib/shell.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -1670,4 +1670,280 @@ test("touchedPrs: a push after a plain cd is in that folder", () => {
 test("touchedPrs: at most three, without repeats", () => {
 	assert.deepEqual(touchedPrs("git push && git push", "/repo"), [{ dir: "/repo" }]);
 	assert.equal(touchedPrs("git push origin a && git push origin b && git push origin c && git push origin d", "/repo").length, 3);
+});
+
+const WAIVER = { promptId: "u1", run: "user-waiver" };
+
+test("waiveReview records Waived for HEAD; landing that exact commit asks the user, any other is refused", () => {
+	const { dir, root, head, check, commit } = repo();
+	assert.deepEqual(waiveReview(dir, WAIVER, root), { waived: [{ dir: realpathSync(dir), sha: head, branch: "feat/a" }], problems: [] });
+	for (const landing of ["gh pr create --fill", "git push origin feat/a:main"]) {
+		const asked = check(landing);
+		assert.equal(asked?.action, "confirm", landing);
+		assert.match(asked!.reason!, new RegExp(`${head.slice(0, 7)} has no reviewer Yes: the user waived its review`));
+	}
+	const next = commit({ "src/b.ts": "export const b = 1;\n" });
+	assert.equal(action(check("gh pr create --fill")), "block");
+	assert.match(check("gh pr create --fill")!.reason!, new RegExp(`no reviewer verdict recorded for ${next.slice(0, 7)}`));
+});
+
+test("a waived commit asks only after every other landing in the command is covered", () => {
+	const { root, head, base, git, commit, check, review, dir } = repo();
+	review(report(head, "Yes", base));
+	git("switch", "-qc", "feat/b");
+	commit({ "src/b.ts": "export const b = 1;\n" });
+	waiveReview(dir, WAIVER, root);
+	git("switch", "-q", "feat/a");
+	commit({ "src/c.ts": "export const c = 1;\n" });
+	assert.equal(action(check("git push origin feat/b:main feat/a:main")), "block", "the unreviewed feat/a refuses even beside a waived feat/b");
+});
+
+test("waiveReview waives nothing on a branch level with its remote base", () => {
+	const { dir, root, git } = repo();
+	git("switch", "-q", "main");
+	const result = waiveReview(dir, WAIVER, root);
+	assert.deepEqual(result.waived, []);
+	assert.match(result.problems.join("\n"), /^nothing to waive: HEAD [0-9a-f]{7} is not ahead of origin\/main$/);
+});
+
+test("in a folder of repositories waiveReview waives each repository whose HEAD is ahead of its remote base", () => {
+	const parent = temp("reviews-ws-");
+	const root = temp("reviews-ws-records-");
+	const a = repo(join(parent, "a"), root);
+	const b = repo(join(parent, "b"), root);
+	b.git("switch", "-q", "main");
+	const result = waiveReview(parent, WAIVER, root);
+	assert.deepEqual(result.waived.map((w) => w.sha), [a.head]);
+	assert.deepEqual(result.problems, []);
+	assert.equal(checkReview("gh pr create --fill", a.dir, parent, OPTIONS, root)?.action, "confirm");
+	assert.deepEqual(waiveReview(parent, WAIVER, root, b.dir).waived, [], "from inside a repository only its own HEAD counts");
+});
+
+test("a reviewer's report can't claim Waived, and Waived closes the round count like Yes", () => {
+	assert.equal(parseReview(report("abc1234", "Waived", "0000aaa")), undefined, "only the user's command records Waived");
+	assert.equal(roundNumber([{ verdict: "Waived" }, { verdict: "No" }]), 1);
+	assert.equal(roundNumber([{ verdict: "No" }, { verdict: "Waived" }, { verdict: "No" }]), 2);
+});
+
+const VERIFIED: ReviewGateOptions = { ...OPTIONS, verifiedAt: () => true };
+
+/** The base moves by an unrelated commit, and the work branch is rebased onto it without conflicts. */
+function rebasedOntoMovedBase(r: ReturnType<typeof repo>): string {
+	r.git("switch", "-q", "main");
+	r.commit({ "src/other.ts": "export const other = 1;\n" });
+	r.git("push", "-q", "origin", "main");
+	r.git("switch", "-q", "feat/a");
+	r.git("rebase", "-q", "main");
+	return r.git("rev-parse", "HEAD");
+}
+
+test("a Yes carries to a conflict-free rebase of the same change once the checks passed on it", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	const rebased = rebasedOntoMovedBase(r);
+	assert.notEqual(rebased, r.head);
+	assert.equal(r.check("gh pr create --fill", VERIFIED), undefined);
+	const carried = readReports(r.dir, rebased, r.root);
+	assert.equal(carried.length, 1);
+	assert.equal(carried[0]!.verdict, "Yes");
+	assert.match(carried[0]!.report, new RegExp(`carried from ${r.head.slice(0, 7)}`));
+});
+
+test("a carried Yes needs the checks to pass on the rebased content first", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	rebasedOntoMovedBase(r);
+	const waiting = r.check("gh pr create --fill", { ...OPTIONS, verifiedAt: () => "the checks pass on it: run `npm test`" });
+	assert.equal(waiting?.action, "block");
+	assert.match(waiting!.reason!, /same change as [0-9a-f]{7}, whose Yes carries over once the checks pass on it: run `npm test`/);
+	assert.doesNotMatch(waiting!.reason!, /requesting-code-review/, "a carry waiting for the checks needs no new review");
+	assert.equal(action(r.check("gh pr create --fill", OPTIONS)), "block", "no verifiedAt: nothing carries");
+});
+
+test("a Yes doesn't carry when a context line, the content or a file name changed", () => {
+	// Context: the same added line, but the line above it now reads differently (a resolved conflict).
+	const c = repo();
+	const reviewed = c.commit({ "src/base.ts": "export const base = 1;\nexport const extra = 2;\n" });
+	c.review(report(reviewed, "Yes", c.base));
+	c.git("switch", "-q", "main");
+	c.commit({ "src/base.ts": "export const base = 10;\n" });
+	c.git("push", "-q", "origin", "main");
+	c.git("switch", "-qc", "feat/b");
+	c.commit({ "src/a.ts": "export const a = 1;\n", "docs/tasks/2026-01-01-a.md": "# A\n", "src/base.ts": "export const base = 10;\nexport const extra = 2;\n" });
+	assert.equal(action(c.check("gh pr create --fill", VERIFIED)), "block", "context line changed");
+
+	// Content: an amend that changes what the branch adds.
+	const a = repo();
+	a.review(report(a.head, "Yes", a.base));
+	writeFileSync(join(a.dir, "src/a.ts"), "export const a = 2;\n");
+	a.git("commit", "-qam", "amended", "--amend");
+	assert.equal(action(a.check("gh pr create --fill", VERIFIED)), "block", "content changed");
+
+	// File name: the same file moved after the Yes.
+	const n = repo();
+	n.review(report(n.head, "Yes", n.base));
+	n.git("mv", "src/a.ts", "src/b.ts");
+	n.git("commit", "-qm", "renamed", "--amend");
+	assert.equal(action(n.check("gh pr create --fill", VERIFIED)), "block", "renamed");
+});
+
+test("a Yes carries when the base changed another part of a file the branch changes", () => {
+	const r = repo(undefined, undefined, "one\ntwo\nthree\nfour\nfive\nsix\n");
+	const reviewed = r.commit({ "README.md": "one\ntwo\nthree\nfour\nfive\nsix\nseven\n" });
+	r.review(report(reviewed, "Yes", r.base));
+	r.git("switch", "-q", "main");
+	r.commit({ "README.md": "ONE\ntwo\nthree\nfour\nfive\nsix\n" });
+	r.git("push", "-q", "origin", "main");
+	r.git("switch", "-q", "feat/a");
+	r.git("rebase", "-q", "main");
+	assert.equal(r.check("gh pr create --fill", VERIFIED), undefined);
+});
+
+test("a Yes doesn't carry when a binary file changed after it", () => {
+	const r = repo();
+	writeFileSync(join(r.dir, "logo.png"), Buffer.from([0, 1, 2, 3, 0, 255]));
+	r.git("add", "logo.png");
+	r.git("commit", "-qm", "logo");
+	const reviewed = r.git("rev-parse", "HEAD");
+	r.review(report(reviewed, "Yes", r.base));
+	writeFileSync(join(r.dir, "logo.png"), Buffer.from([0, 1, 2, 3, 0, 254]));
+	r.git("commit", "-qam", "logo", "--amend");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block");
+});
+
+test("branchRounds counts the review rounds since the branch's last passing verdict", () => {
+	const r = repo();
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 0);
+	r.review(report(r.head, "No", r.base), "p1", "r1");
+	r.review(report(r.head, "With fixes", r.base), "p1", "r2");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 1, "parallel reviewers of one prompt are one round");
+	const fixed = r.commit({ "src/a.ts": "export const a = 2;\n" });
+	r.review(report(fixed, "With fixes", r.head), "p1", "r3");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 2, "a later round in the same prompt still counts");
+	const again = r.commit({ "src/a.ts": "export const a = 3;\n" });
+	r.review(report(again, "Yes", fixed), "p2");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 0, "a Yes closes the count");
+	const more = r.commit({ "src/a.ts": "export const a = 4;\n" });
+	r.review(report(more, "No", again), "p3");
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 1);
+	waiveReview(r.dir, WAIVER, r.root);
+	assert.equal(branchRounds(r.dir, r.dir, r.root), 0, "so does the user's waiver");
+});
+
+test("checkReviewDispatch refuses a review of unverified edits and asks before a third round", () => {
+	const owed = { unverified: true, owed: ["npm test", "npm run lint"], verifyLine: "node kit/scripts/verify.ts", rounds: 0 };
+	const blocked = checkReviewDispatch(owed);
+	assert.equal(blocked?.action, "block");
+	assert.match(blocked!.reason!, /npm test.*npm run lint/);
+	assert.match(blocked!.reason!, /node kit\/scripts\/verify\.ts/);
+	assert.equal(checkReviewDispatch({ ...owed, rounds: 2 })?.action, "block", "unverified wins over the round question");
+	const third = checkReviewDispatch({ ...owed, unverified: false, rounds: 2 });
+	assert.equal(third?.action, "confirm");
+	assert.match(third!.reason!, /two review rounds without a Yes.*waive-review/s);
+	assert.equal(checkReviewDispatch({ ...owed, unverified: false, rounds: 1 }), undefined);
+	assert.equal(checkReviewDispatch({ ...owed, owed: [], rounds: 0 }), undefined, "nothing owed: nothing to run first");
+});
+
+test("a Yes whose range didn't reach the base doesn't carry", () => {
+	const r = repo();
+	const partial = r.commit({ "src/b.ts": "export const b = 1;\n" });
+	r.review(report(partial, "Yes", r.head));
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block", "landing it is refused: it covers only the last commit");
+	r.git("commit", "-q", "--amend", "-m", "reworded");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block", "a reword doesn't turn it into a whole-branch Yes");
+});
+
+test("the newest review of the same change decides: a later No isn't overridden by an older Yes", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	r.git("commit", "-q", "--amend", "-m", "reworded once");
+	r.review(report(r.git("rev-parse", "HEAD"), "No", r.base));
+	r.git("commit", "-q", "--amend", "-m", "reworded twice");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block");
+	r.review(report(r.git("rev-parse", "HEAD"), "Yes", r.base));
+	r.git("commit", "-q", "--amend", "-m", "reworded three times");
+	assert.equal(r.check("gh pr create --fill", VERIFIED), undefined, "a newer Yes carries again");
+});
+
+test("a Yes doesn't carry when a file's mode changed after it", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	r.git("update-index", "--chmod=+x", "src/a.ts");
+	r.git("commit", "-q", "--amend", "--no-edit");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block");
+});
+
+test("a Yes doesn't carry when the same line moved to another place with the same neighbours", () => {
+	// Indented, like YAML under one key: no line is a hunk heading, so a one-line-context diff can't tell the places apart.
+	const r = repo(undefined, undefined, "  a\n  x\n  b\n  a\n  x\n  b\n");
+	const reviewed = r.commit({ "README.md": "  a\n  NEW\n  x\n  b\n  a\n  x\n  b\n" });
+	r.review(report(reviewed, "Yes", r.base));
+	writeFileSync(join(r.dir, "README.md"), "  a\n  x\n  b\n  a\n  NEW\n  x\n  b\n");
+	r.git("commit", "-qam", "moved", "--amend");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block");
+});
+
+test("a Yes whose review chain passes through a waived commit asks at the landing; it doesn't carry", () => {
+	const r = repo();
+	waiveReview(r.dir, WAIVER, r.root);
+	const fixed = r.commit({ "src/a.ts": "export const a = 2;\n" });
+	r.review(report(fixed, "Yes", r.head), "p2");
+	const asked = r.check("gh pr create --fill");
+	assert.equal(asked?.action, "confirm");
+	assert.match(asked!.reason!, new RegExp(`${fixed.slice(0, 7)} has a reviewer Yes, but its review chain passes through ${r.head.slice(0, 7)}, whose review the user waived`));
+	r.git("commit", "-q", "--amend", "-m", "reworded");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block", "no carry through a waived commit");
+});
+
+test("one question names every waived commit a command lands", () => {
+	const r = repo();
+	waiveReview(r.dir, WAIVER, r.root);
+	r.git("switch", "-qc", "feat/b");
+	const b = r.commit({ "src/b.ts": "export const b = 1;\n" });
+	waiveReview(r.dir, { promptId: "u2", run: "user-waiver" }, r.root);
+	const asked = r.check("git push origin feat/a:main feat/b:main");
+	assert.equal(asked?.action, "confirm");
+	assert.match(asked!.reason!, new RegExp(r.head.slice(0, 7)));
+	assert.match(asked!.reason!, new RegExp(b.slice(0, 7)));
+});
+
+test("a carry that no check run here could prove gets the ordinary review reason", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	rebasedOntoMovedBase(r);
+	const reason = r.check("gh pr create --fill", { ...OPTIONS, verifiedAt: () => ({ cannot: "no verification commands can be read here" }) })!.reason!;
+	assert.match(reason, /no reviewer verdict recorded/);
+	assert.match(reason, /requesting-code-review/);
+	assert.doesNotMatch(reason, /No new review is needed/);
+});
+
+test("a Yes carries for a file that isn't UTF-8", () => {
+	const r = repo();
+	writeFileSync(join(r.dir, "legacy.txt"), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, 0x6f, 0x6b, 0x0a]));
+	r.git("add", "legacy.txt");
+	r.git("commit", "-qm", "latin-1");
+	r.review(report(r.git("rev-parse", "HEAD"), "Yes", r.base));
+	rebasedOntoMovedBase(r);
+	assert.equal(r.check("gh pr create --fill", VERIFIED), undefined);
+});
+
+test("checkWaiverLaunch refuses starting claude or pi with waive-review, and nothing that only mentions it", () => {
+	for (const command of [
+		'claude -p "/eng-kit:waive-review"',
+		"npx @anthropic-ai/claude-code -p /eng-kit:waive-review",
+		"echo /eng-kit:waive-review | claude -p",
+		'bash -lc "claude -p /eng-kit:waive-review"',
+		"timeout 30 claude -p /eng-kit:waive-review",
+		'CLAUDE_X=1 claude.exe -p "/waive-review"',
+		"pi -p /waive-review",
+		'eval "pi -p /waive-review"',
+	]) assert.equal(checkWaiverLaunch(command)?.action, "block", command);
+	for (const command of [
+		'git commit -m "fix(review-gate): refuse starting claude or pi with waive-review"',
+		"git commit -F - <<'EOF'\nfix: guard\n\nshell calls that start claude or pi with waive-review are refused\nEOF",
+		'gh pr create --title "0.44.0" --body "the guard refuses claude -p /eng-kit:waive-review"',
+		'grep -rn "claude -p.*waive-review" lib',
+		'node --test --test-name-pattern "starting pi or Claude Code with waive-review" tests/extensions.test.ts',
+		"claude --version",
+	]) assert.equal(checkWaiverLaunch(command), undefined, command);
 });

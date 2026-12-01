@@ -10,7 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import { apiWrite, commandName, foldPath, judgeReadings, otherReadings, withoutComments, splitSegments, tokenize, unwrapToken, type GuardDecision } from "./patterns.ts";
@@ -18,7 +18,8 @@ import { bare, blankQuoted, follow, heredocs, MOVES, moveSegments, parseMove, pl
 import { canonical, projectRepos } from "./repos.ts";
 import { allLandings, baseBranch, currentBranch, pushedToBase, type Landing } from "./workdocs.ts";
 
-export type Verdict = "Yes" | "With fixes" | "No" | "Inconclusive";
+/** `Waived` is never a reviewer's word: only the user's waive-review command records it (see `waiveReview`). */
+export type Verdict = "Yes" | "With fixes" | "No" | "Inconclusive" | "Waived";
 
 /** One reviewer run's verdict on one commit. A run that failed counts as Inconclusive for the commit it reviewed. */
 export interface ReviewRecord {
@@ -60,9 +61,19 @@ export interface ReviewGateOptions {
 	powershell?: boolean;
 	/** In a workspace: the repository folder holding a folder, so a checkout nested in another repository is told apart. */
 	repoOf?: (dir: string) => string | undefined;
+	/** Whether the session's checks passed on content equal to `sha` (a clean tree there): a Yes carries over only then. */
+	verifiedAt?: VerifiedAt;
 }
 
-const RANK: Record<Verdict, number> = { Yes: 0, "With fixes": 1, Inconclusive: 2, No: 3 };
+/**
+ * `true` when the checks passed on exactly `sha`'s content; else what must happen first, as "<what must happen>" ("the
+ * checks pass on it: run …"); or `{ cannot }` when nothing a run can do here would prove it (no checks, no fingerprint),
+ * so the landing gets the ordinary review reason.
+ */
+export type VerifiedAt = (where: string, sha: string) => true | string | { cannot: string };
+
+const WAIVED_REPORT = "Waived by the user with the waive-review command: no reviewer ran for this commit, and its landing asks the user.";
+const RANK: Record<Verdict, number> = { Yes: 0, Waived: 0, "With fixes": 1, Inconclusive: 2, No: 3 };
 // A verdict word followed by `/` or `|` is the unfilled template line, not a verdict.
 const VERDICT = /Ready to merge[*_]*:[*_\s]*(Yes|No|With fixes|Inconclusive)\b(?![*_\s]*[/|])/gi;
 const HEAD = /Reviewed HEAD[*_]*:[*_\s`]*([0-9a-f]{7,40})\b/gi;
@@ -128,7 +139,7 @@ export function recordVerdict(projectDir: string, rev: string, verdict: Verdict,
 	for (const [i, { dir: repo, sha }] of found.entries()) {
 		const base = bases[i];
 		// A Yes counts only with its range; a verdict short of Yes holds a landing back without one (a shallow clone).
-		if (extra.base !== undefined && !base && verdict === "Yes") continue;
+		if (extra.base !== undefined && !base && passes(verdict)) continue;
 		const record: ReviewRecord = { sha, base, verdict, promptId: ids.promptId, at: Date.now(), report: extra.report?.slice(0, MAX_REPORT) };
 		const dir = repoStore(repo, root, extra.deadline);
 		// The folder's own key is where nothing reads this repository's records: no answer is a miss.
@@ -152,9 +163,48 @@ export function recordVerdict(projectDir: string, rev: string, verdict: Verdict,
 	}
 	// A verdict that holds a landing back should reach every repository that has the commit, or a parallel Yes there
 	// stands alone: the caller is told which way it missed, and the records written stay as they are.
-	const missed = verdict !== "Yes" && (failure !== undefined || !complete) ? (failure ?? "a repository could not be searched in time") : undefined;
+	const missed = !passes(verdict) && (failure !== undefined || !complete) ? (failure ?? "a repository could not be searched in time") : undefined;
 	if (first) return missed === undefined ? first : { ...first, missed };
 	return failure ?? `Reviewed BASE ${extra.base} is not a commit in ${here(projectDir)}`;
+}
+
+/** What `waiveReview` did: the commits it waived (with their branch), and why it waived nothing or missed a repository. */
+export interface WaiveResult {
+	waived: Array<{ dir: string; sha: string; branch?: string }>;
+	problems: string[];
+}
+
+/**
+ * The user's waiver (the waive-review command, never a reviewer's report): `Waived` for the HEAD of the checkout at
+ * `where` (a worktree too), or, from a folder of repositories, for each repository whose HEAD isn't on its remote base
+ * yet. Its range starts at the merge-base, so it covers the whole branch; the review gate then asks the user before
+ * that exact commit lands.
+ */
+export function waiveReview(projectDir: string, ids: { promptId: string; run: string }, root?: string, where = projectDir): WaiveResult {
+	const top = git(where, ["rev-parse", "--show-toplevel"]);
+	const { repos } = projectRepos(projectDir);
+	const dirs = top !== undefined ? [top] : repos.map((r) => join(projectDir, r));
+	const result: WaiveResult = { waived: [], problems: [] };
+	for (const dir of dirs) {
+		const sha = git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+		const base = baseBranch(dir);
+		if (!sha || base === undefined) {
+			if (top !== undefined) result.problems.push(`nothing to waive: ${!sha ? "HEAD names no commit" : "no base branch found"} in ${dir}`);
+			continue;
+		}
+		const anchor = anchorRef(dir, "origin", base);
+		// Already on the remote base: nothing would land, so there is nothing to waive.
+		if (isAncestor(dir, sha, anchor)) {
+			if (top !== undefined) result.problems.push(`nothing to waive: HEAD ${short(sha)} is not ahead of ${anchor.replace(/^refs\/(remotes|heads)\//, "")}`);
+			continue;
+		}
+		const from = git(dir, ["merge-base", sha, anchor]);
+		const recorded = from ? recordVerdict(projectDir, sha, "Waived", ids, root, { base: from, report: WAIVED_REPORT }) : `${short(sha)} shares no history with ${anchor}`;
+		if (typeof recorded === "string") result.problems.push(recorded);
+		else result.waived.push({ dir, sha, branch: currentBranch(dir) || undefined });
+	}
+	if (result.waived.length === 0 && result.problems.length === 0) result.problems.push("nothing to waive: no repository here has a HEAD ahead of its remote base branch");
+	return result;
 }
 
 /**
@@ -256,21 +306,21 @@ function here(projectDir: string): string {
 	return kind === "workspace" ? `any repository here (${repos.join(", ")})` : "this repository";
 }
 
-/** Recorded rounds per reviewed SHA, newest first: the latest prompt's reviews combined to the worst verdict. */
-export function readReviews(projectDir: string, root?: string): ReviewRound[] {
+/** Every verdict record in the project's store, one per reviewer run. */
+function readRecords(projectDir: string, root?: string): ReviewRecord[] {
 	const dir = reviewsDir(projectDir, root);
-	let names: string[];
 	try {
 		if (!ownDir(dir)) return [];
-		names = readdirSync(dir).filter((n) => n.endsWith(".json"));
+		return readdirSync(dir).filter((n) => n.endsWith(".json")).flatMap((name) => readRecord(join(dir, name)) ?? []);
 	} catch {
 		return [];
 	}
+}
+
+/** Recorded rounds per reviewed SHA, newest first: the latest prompt's reviews combined to the worst verdict. */
+export function readReviews(projectDir: string, root?: string): ReviewRound[] {
 	const bySha = new Map<string, ReviewRecord[]>();
-	for (const name of names) {
-		const record = readRecord(join(dir, name));
-		if (record) bySha.set(record.sha, [...(bySha.get(record.sha) ?? []), record]);
-	}
+	for (const record of readRecords(projectDir, root)) bySha.set(record.sha, [...(bySha.get(record.sha) ?? []), record]);
 	const combined: ReviewRound[] = [];
 	for (const records of bySha.values()) {
 		const latest = records.reduce((a, b) => (b.at > a.at ? b : a));
@@ -449,8 +499,100 @@ export function reviewChain(projectDir: string, sha: string, root?: string): Arr
 
 /** The number of the round that follows `chain` (newest first), counted from the last Yes: a Yes closes a converged scope. */
 export function roundNumber(chain: Array<{ verdict: Verdict }>): number {
-	const yes = chain.findIndex((r) => r.verdict === "Yes");
+	const yes = chain.findIndex((r) => passes(r.verdict));
 	return (yes === -1 ? chain.length : yes) + 1;
+}
+
+/**
+ * The review rounds since the branch's last passing verdict (a Yes, a carried Yes or the user's waiver): from HEAD back
+ * to that commit, or to the remote base, each reviewed commit counts once per prompt that reviewed it, so parallel
+ * reviewers are one round and a later round in the same prompt is another.
+ */
+export function branchRounds(where: string, projectDir: string, root?: string): number {
+	const base = baseBranch(where);
+	if (base === undefined) return 0;
+	const commits = lines(git(where, ["rev-list", `--max-count=${MAX_ROUND_COMMITS}`, "HEAD", `^${anchorRef(where, "origin", base)}`]));
+	const bySha = new Map<string, ReviewRecord[]>();
+	for (const record of readRecords(storeFor(projectDir, where, "verdicts"), root)) bySha.set(record.sha, [...(bySha.get(record.sha) ?? []), record]);
+	const rounds = new Set<string>();
+	for (const sha of commits) {
+		const records = bySha.get(sha) ?? [];
+		if (records.some((r) => passes(r.verdict))) break;
+		for (const r of records) rounds.add(`${sha}\0${r.promptId}`);
+	}
+	return rounds.size;
+}
+
+/**
+ * A waiver is the user's word: a shell call that starts Claude Code or pi with the waive-review command (a nested
+ * session whose prompt hook would record it) is refused, in every reading of the command. Only the program a segment
+ * runs counts (after `NAME=value` and wrappers such as `env` or `npx`), and only the script of `sh -c`/`bash -c` or
+ * `eval` is read again, so a commit message or a grep that names them passes.
+ */
+export function checkWaiverLaunch(command: string): GuardDecision | undefined {
+	const reason = "Only the user waives a review: they type the waive-review command (`/eng-kit:waive-review` in Claude Code, `/waive-review` in pi or a project install) as their own prompt. Ask them; don't start a session with it.";
+	return judgeReadings(command, (text) => (launchesWaiver(text, 0) ? { action: "block", reason } : undefined));
+}
+
+const LAUNCH_WRAPPERS = new Set(["env", "npx", "bunx", "pnpx", "exec", "command", "nohup", "time", "timeout", "sudo", "nice"]);
+const LAUNCH_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+
+/** Whether `text` starts claude or pi while it names waive-review anywhere (a pipe or heredoc can feed it), a few levels deep. */
+function launchesWaiver(text: string, depth: number): boolean {
+	const mentioned = /waive-review/i.test(text);
+	for (const words of splitSegments(tokenize(text))) {
+		let i = 0;
+		while (i < words.length) {
+			const word = unwrapToken(words[i]!);
+			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+				i += 1;
+				continue;
+			}
+			const wrapper = commandName(word);
+			if (!LAUNCH_WRAPPERS.has(wrapper)) break;
+			i += 1;
+			while (i < words.length && (words[i]!.startsWith("-") || (wrapper === "timeout" && /^\d/.test(words[i]!)) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!))) i += 1;
+		}
+		if (i >= words.length) continue;
+		const name = commandName(unwrapToken(words[i]!)).replace(/\.(exe|cmd|bat|ps1)$/, "");
+		if (mentioned && (name === "claude" || name === "claude-code" || name === "pi")) return true;
+		if (depth >= 3) continue;
+		if (LAUNCH_SHELLS.has(name)) {
+			const flag = words.findIndex((w, k) => k > i && /^-[a-z]*c[a-z]*$/.test(w));
+			if (flag >= 0 && words[flag + 1] !== undefined && launchesWaiver(words[flag + 1]!, depth + 1)) return true;
+		}
+		if (name === "eval" && launchesWaiver(words.slice(i + 1).join(" "), depth + 1)) return true;
+	}
+	return false;
+}
+
+/** What `checkReviewDispatch` weighs before a kit reviewer runs. */
+export interface DispatchState {
+	/** Edits since the last passing run of the checks. */
+	unverified: boolean;
+	/** The checks the edits owe. */
+	owed: string[];
+	/** How to run them, as a phrase: "`node <kit>/scripts/verify.ts` as a command of its own", "the run_verification tool". */
+	verifyLine: string;
+	/** `branchRounds` of the branch under review. */
+	rounds: number;
+}
+
+/** Before a kit reviewer runs: refuse a review of unverified edits, and ask the user before a third round without a Yes. */
+export function checkReviewDispatch(state: DispatchState): GuardDecision | undefined {
+	if (state.unverified && state.owed.length > 0) {
+		return {
+			action: "block",
+			reason: `The reviewer runs only on verified code, and these checks haven't passed on the current edits: ${state.owed.map((c) => `\`${c}\``).join(", ")}. Run ${state.verifyLine}, then dispatch the review.`,
+		};
+	}
+	if (state.rounds >= MAX_ROUNDS) {
+		return {
+			action: "confirm",
+			reason: `This branch has had two review rounds without a Yes. The user decides: ship it as it is (they type the waive-review command), fix the open findings without another round (then waive-review), or run another round (allow this call).`,
+		};
+	}
+	return undefined;
 }
 
 /** The highest finding number per prefix (`F`, `S`, `T`, `C`) in the reports of the chain's rounds, so a new finding never reuses an old ID. */
@@ -516,6 +658,8 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 	// The same segments as below, each with the folder it runs in as far as the guard can place it.
 	const placed = options.workspace ? segmentFolders(command, cwd, options.powershell) : [];
 	let unsafeBefore = false;
+	// A waived commit asks the user, but only once nothing else this command lands is refused; the question names them all.
+	const asked: string[] = [];
 	// A parenthesis in quotes or after a backslash is an argument: the tokenizer drops its quotes, so only a command
 	// without one may drop a word that was a subshell's parenthesis alone (as Subshells tells them apart).
 	const count = (s: string) => s.match(/[()]/g)?.length ?? 0;
@@ -586,12 +730,14 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 				if (ref === undefined) {
 					return { action: "confirm", reason: "Review gate: can't tell locally which commit this PR/MR merge lands. Check that its head commit has a Yes review, or merge it by branch name." };
 				}
-				const problem = uncovered(where, projectDir, base, ref, remote, root);
-				if (problem) return decision(options.missing, problem, options);
+				const problem = uncovered(where, projectDir, base, ref, remote, root, options.verifiedAt);
+				if (problem?.kind === "ask") asked.push(problem.text);
+				else if (problem?.kind === "plain") return { action: options.missing, reason: `Review gate: ${problem.text}` };
+				else if (problem) return decision(options.missing, problem.text, options);
 			}
 		}
 	}
-	return undefined;
+	return asked.length === 0 ? undefined : { action: "confirm", reason: `Review gate: ${[...new Set(asked)].join(" ")}` };
 }
 
 /** The landings (not commits) of a command's segments, counted by what each lands where, so a message's text doesn't count. */
@@ -917,9 +1063,19 @@ function targets(l: Exclude<Landing, { kind: "commit" }>, where: string, base: s
 	return refs.length === 0 ? [undefined] : refs;
 }
 
-function uncovered(where: string, projectDir: string, base: string, ref: string, remote: string, root?: string): string | undefined {
+/**
+ * Why a landing of `ref` isn't covered: `review` needs a (new) review, `plain` names its own remedy (a carried Yes
+ * waiting for the checks), `ask` is the user's waiver, which the user confirms at the landing.
+ */
+interface Problem {
+	kind: "review" | "plain" | "ask";
+	text: string;
+}
+
+function uncovered(where: string, projectDir: string, base: string, ref: string, remote: string, root?: string, verifiedAt?: VerifiedAt): Problem | undefined {
+	const review = (text: string): Problem => ({ kind: "review", text });
 	const sha = git(where, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-	if (!sha) return `can't resolve ${ref}.`;
+	if (!sha) return review(`can't resolve ${ref}.`);
 	// Already on the remote's base branch: nothing new lands. Only a remote-tracking ref proves that; the
 	// local base branch never does, since unreviewed commits may sit on it.
 	const tracking = `refs/remotes/${remote}/${base}`;
@@ -931,22 +1087,125 @@ function uncovered(where: string, projectDir: string, base: string, ref: string,
 	const reviews = readReviews(storeFor(projectDir, where, "verdicts"), root);
 	const match = reviews.find((r) => r.sha === sha);
 	if (!match) {
+		// A rebase without conflicts keeps the change a Yes reviewed: that Yes carries over once the checks pass here.
+		const carried = carry(where, projectDir, sha, reviews, anchorRef(where, remote, base), root, verifiedAt);
+		if (carried === true) return undefined;
+		if (carried !== undefined) return { kind: "plain", text: carried };
 		// Name an earlier review only when it was of this branch (an ancestor): then the branch changed after it.
 		const earlier = reviews.find((r) => isAncestor(where, r.sha, sha));
-		return earlier
-			? `no reviewer verdict recorded for ${short(sha)}; the last review of this branch covers ${short(earlier.sha)}, and the branch changed after it (a new commit, an amend or a rebase), so it needs a new review.`
-			: `no reviewer verdict recorded for ${short(sha)}.`;
+		return review(
+			earlier
+				? `no reviewer verdict recorded for ${short(sha)}; the last review of this branch covers ${short(earlier.sha)}, and the branch changed after it (a new commit, an amend or a rebase), so it needs a new review.`
+				: `no reviewer verdict recorded for ${short(sha)}.`,
+		);
 	}
+	// The user's waiver doesn't land by itself: the user confirms that exact commit at the landing, so a waiver
+	// recorded any other way (a nested session, a scheduled prompt) can't land code unseen.
+	if (match.verdict === "Waived") return { kind: "ask", text: `${short(sha)} has no reviewer Yes: the user waived its review with waive-review. Land it without a review?` };
 	// "With fixes" passes only after the fixes and a re-review of them, which gives a new verdict.
-	if (match.verdict !== "Yes") return `the review of ${short(match.sha)} returned "${match.verdict}".`;
+	if (!passes(match.verdict)) return review(`the review of ${short(match.sha)} returned "${match.verdict}".`);
 	// The reviewed range must reach the remote base, directly or through earlier rounds. Without a tracking
 	// ref (no remote) the local base branch is all there is.
 	const chain: Chain = { where, rounds: reviews, anchor: anchorRef(where, remote, base), memo: new Map(), ancestors: new Map(), calls: 0 };
 	const anchor = chain.anchor;
-	if (match.bases.some((b) => chainOk(chain, b, sha, 1))) return undefined;
-	if (chain.calls >= MAX_CHAIN_CALLS) return `the review of ${short(sha)} chains through more review rounds than the guard checks (${MAX_CHAIN_CALLS} git calls). Review the whole branch from its merge-base.`;
+	if (match.bases.some((b) => chainOk(chain, b, sha, 1))) {
+		// A review chain through a waived commit carries that commit's unreviewed content: the user confirms it at the landing.
+		const waived = waivedOnChain(reviews, match);
+		return waived === undefined ? undefined : { kind: "ask", text: `${short(sha)} has a reviewer Yes, but its review chain passes through ${short(waived)}, whose review the user waived with waive-review. Land it?` };
+	}
+	if (chain.calls >= MAX_CHAIN_CALLS) return review(`the review of ${short(sha)} chains through more review rounds than the guard checks (${MAX_CHAIN_CALLS} git calls). Review the whole branch from its merge-base.`);
 	const range = match.bases.length > 0 ? `${short(match.bases[0]!)}..${short(sha)}` : "no recorded range (a review from before ranges were recorded)";
-	return `the review of ${short(sha)} does not cover the whole branch: it covers ${range}, and nothing reviewed connects it to ${anchor.replace(/^refs\/(remotes|heads)\//, "")}. Review the whole branch from its merge-base, or the commits before ${short(match.bases[0] ?? sha)}.`;
+	return review(`the review of ${short(sha)} does not cover the whole branch: it covers ${range}, and nothing reviewed connects it to ${anchor.replace(/^refs\/(remotes|heads)\//, "")}. Review the whole branch from its merge-base, or the commits before ${short(match.bases[0] ?? sha)}.`);
+}
+
+/** A `Waived` round the review chain from `round` passes through (any base it names, back to `MAX_CHAIN` rounds), if any. */
+function waivedOnChain(rounds: ReviewRound[], round: ReviewRound): string | undefined {
+	const bySha = new Map(rounds.map((r) => [r.sha, r]));
+	const seen = new Set<string>();
+	const todo = [...round.bases];
+	while (todo.length > 0 && seen.size < MAX_CHAIN) {
+		const sha = todo.pop()!;
+		if (seen.has(sha)) continue;
+		seen.add(sha);
+		const link = bySha.get(sha);
+		if (link === undefined) continue;
+		if (link.verdict === "Waived") return link.sha;
+		todo.push(...link.bases);
+	}
+	return undefined;
+}
+
+/**
+ * Whether `reviewed` makes the same change on `base` that the commit with `tree` makes: its own change (from its
+ * merge-base with `anchor`) applied onto `base` in a temporary index gives exactly `tree`, modes and binary files
+ * included. A hunk that doesn't apply, a different result or any git error is "no". Works on any git (`merge-tree
+ * --write-tree --merge-base` needs 2.40); `write-tree` leaves only unreferenced tree objects, which gc removes.
+ */
+function sameChange(where: string, reviewed: string, anchor: string, base: string, tree: string): boolean {
+	const from = git(where, ["merge-base", reviewed, anchor]);
+	if (!from) return false;
+	// Bytes, not text: a file in another encoding than UTF-8 must replay as it is.
+	const diff = spawnSync("git", ["-c", "core.quotePath=false", "diff", "-U3", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", from, reviewed], { cwd: where, timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
+	if (diff.status !== 0) return false;
+	const dir = mkdtempSync(join(tmpdir(), "eng-kit-carry-"));
+	try {
+		const run = (args: string[], input?: Buffer) => spawnSync("git", args, { cwd: where, input, timeout: GIT_TIMEOUT_MS, env: { ...process.env, GIT_INDEX_FILE: join(dir, "index") } });
+		if (run(["read-tree", base]).status !== 0) return false;
+		if (diff.stdout.length > 0 && run(["-c", "apply.whitespace=nowarn", "-c", "apply.ignoreWhitespace=no", "apply", "--cached"], diff.stdout).status !== 0) return false;
+		const written = run(["write-tree"]);
+		return written.status === 0 && written.stdout.toString().trim() === tree;
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/** Review rounds a branch gets before the user decides on another one. */
+const MAX_ROUNDS = 2;
+/** Commits of a branch `branchRounds` walks from HEAD. */
+const MAX_ROUND_COMMITS = 200;
+/** Reviewed commits, newest first and not yet on the base, that a carry compares with the landed commit. */
+const MAX_CARRY = 5;
+/** Recorded rounds a carry looks through for those, landed ones included. */
+const MAX_CARRY_SCAN = 50;
+/** The carry's share of the hook's 10 s: past it the landing gets the ordinary review reason, never a pass. */
+const CARRY_BUDGET_MS = 3000;
+
+/**
+ * The newest review of the same change as `sha` (see `sameChange`) among the last few, carried to `sha` when it is a Yes
+ * that covered its whole branch, through no waived commit, and the checks passed on `sha`'s content: `true` when
+ * recorded, a reason when the checks haven't passed yet, undefined when nothing can carry (the ordinary review reason).
+ */
+function carry(where: string, projectDir: string, sha: string, reviews: ReviewRound[], anchor: string, root: string | undefined, verifiedAt?: VerifiedAt): true | string | undefined {
+	const deadline = Date.now() + CARRY_BUDGET_MS;
+	const base = git(where, ["merge-base", sha, anchor]);
+	const tree = git(where, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]);
+	if (!base || !tree) return undefined;
+	// The paths a change touches, and how: a cheap filter before a replay, equal for any rebase of the same change.
+	const paths = (from: string, to: string) => git(where, ["diff", "--name-status", "--no-renames", "-z", from, to]);
+	const mine = paths(base, sha);
+	if (mine === undefined) return undefined;
+	let compared = 0;
+	for (const round of reviews.slice(0, MAX_CARRY_SCAN)) {
+		if (compared >= MAX_CARRY || Date.now() > deadline) return undefined;
+		if (round.sha === sha || isAncestor(where, round.sha, anchor)) continue;
+		compared += 1;
+		const from = git(where, ["merge-base", round.sha, anchor]);
+		if (!from || paths(from, round.sha) !== mine || !sameChange(where, round.sha, anchor, base, tree)) continue;
+		// The newest review of this change decides: an older Yes never overrides a later No, and a waiver stays with its commit.
+		if (round.verdict !== "Yes") return undefined;
+		// Only a Yes whose own range reached the base, through no waived commit, carries; the carried record covers the whole branch.
+		const chain: Chain = { where, rounds: reviews, anchor, memo: new Map(), ancestors: new Map(), calls: 0 };
+		if (!round.bases.some((b) => chainOk(chain, b, round.sha, 1)) || waivedOnChain(reviews, round) !== undefined) return undefined;
+		const verified = verifiedAt?.(where, sha) ?? "the checks pass on it";
+		if (typeof verified === "object") return undefined;
+		if (verified !== true) {
+			return `no reviewer verdict recorded for ${short(sha)}; it is the same change as ${short(round.sha)}, whose Yes carries over once ${verified}. No new review is needed for that.`;
+		}
+		const report = `Yes carried from ${short(round.sha)} (${round.sha}): the same change on a newer base, and the checks passed on its content.`;
+		const recorded = recordVerdict(projectDir, sha, "Yes", { promptId: `carried-${Date.now()}`, run: "carried" }, root, { base, report });
+		return typeof recorded === "string" ? `no reviewer verdict recorded for ${short(sha)}; carrying the Yes of ${short(round.sha)} failed: ${recorded}.` : true;
+	}
+	return undefined;
 }
 
 /**
@@ -1076,6 +1335,11 @@ function prune(dir: string, now = Date.now()): void {
 			// raced with another hook: ignore
 		}
 	}
+}
+
+/** A verdict that lands its commit: the reviewer's Yes, or the user's waiver. */
+function passes(verdict: Verdict): boolean {
+	return verdict === "Yes" || verdict === "Waived";
 }
 
 function normalize(word: string): Verdict {

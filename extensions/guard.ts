@@ -9,16 +9,20 @@
  * reviewer run counts as Inconclusive, and so does a report without one of the three lines. A successful
  * `gh pr create` makes later pushes to its branch landings. A check that throws makes pi block the call. A background run may never report back here, so a missing verdict asks the
  * human rather than blocking.
+ *
+ * A `reviewer` subagent call is blocked while the edits are unverified, and asks before a third round without a Yes.
+ * `/waive-review` (typed by the user) records `Waived` for HEAD; a Yes carries to a conflict-free rebase of the same change
+ * once the checks passed on it.
  */
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { basename, isAbsolute, join as joinPath, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readProjectJson } from "./lib/config.ts";
 import { checkCommand, checkPath, type GuardConfig, type GuardDecision } from "./lib/patterns.ts";
 import { resolveVerifyCommands } from "./lib/commands.ts";
-import { checkGateFiles, checkReview, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack } from "./lib/reviews.ts";
-import { canonical } from "./lib/repos.ts";
+import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, waiveReview } from "./lib/reviews.ts";
+import { canonical, projectRepos } from "./lib/repos.ts";
 import { guardBaseline, guardScope, hooksPaths, isGuardBaseline, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./lib/scope.ts";
 import { verifyState } from "./lib/verify-state.ts";
 import { cleanAt } from "./lib/worktree.ts";
@@ -96,6 +100,7 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 	 * stricter decision wins. Loosening needs this session's trust and, for a subagent, its parent's.
 	 */
 	function check(toolName: string, input: Record<string, unknown>, ctx: ExtensionContext): { decision: GuardDecision; subject: string } | undefined {
+		if (toolName === "subagent") return subagentAgents(input).includes("reviewer") ? { decision: reviewDispatch(ctx, input), subject: "the reviewer agent" } : undefined;
 		if (toolName !== "bash" && toolName !== "powershell" && toolName !== "read" && toolName !== "write" && toolName !== "edit") return undefined;
 		const subject = String(toolName === "bash" || toolName === "powershell" ? (input.command ?? "") : (input.path ?? ""));
 		const rec = record ?? take(ctx);
@@ -130,13 +135,51 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 		const workspace = scope.repos.size === 0 ? undefined : { cwd: ctx.cwd, repos: [...scope.repos.keys()].map((dir) => basename(dir)), dirsFor: (repo: string) => scope.repos.get(repo)?.workDocs ?? workDocs, powershell, slow: verifyState.slowParts };
 		if (decision.action !== "block") decision = checkWorkDocs(subject, project, workDocs, workspace) ?? decision;
 		if (decision.action !== "block") decision = join(decision, checkGateFiles(subject, ctx.cwd, project, GUARD_FILE, scope.kind !== "repo"));
+		if (decision.action !== "block") decision = join(decision, checkWaiverLaunch(subject));
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const gate = { missing: "confirm" as const, waiver: 'by confirming, or "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir) };
+			const gate = { missing: "confirm" as const, waiver: 'by confirming, for one commit with /waive-review (its landing then asks), or with "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifyState.verifiedAt?.(ctx, where, sha) ?? "the checks pass on it: run the run_verification tool" };
 			decision = join(decision, checkReview(subject, ctx.cwd, project, gate, options.reviewsRoot));
 		}
 		return decision;
 	}
+
+	/**
+	 * A reviewer subagent about to start: blocked while the edits are unverified (its verdict would only count as
+	 * Inconclusive), and a question to the user before a third round without a Yes. The review gate's waiver turns it off.
+	 */
+	function reviewDispatch(ctx: ExtensionContext, input: Record<string, unknown>): GuardDecision {
+		const rec = record ?? take(ctx);
+		if (loadConfig(ctx, rec.cwd, rec.cwd, ctx.isProjectTrusted() && parentTrusted).reviewGate === false) return { action: "allow" };
+		const { commands } = resolveVerifyCommands(ctx.cwd, { detect: false });
+		if (verifyState.unverified && commands.length > 0) verifyState.creditByContent?.(ctx);
+		const unverified = verifyState.unverified && commands.length > 0;
+		// The branch under review is the checkout each reviewer runs in (its step's `cwd`, else the call's); from a folder of
+		// repositories itself, any of them. The most rounds among them counts.
+		const { kind, repos } = projectRepos(ctx.cwd);
+		const all = repos.map((r) => joinPath(ctx.cwd, r));
+		const dirsOf = (where: string) => {
+			const inRepo = kind === "workspace" ? all.find((dir) => where === dir || where.startsWith(dir + "/")) : where;
+			return inRepo !== undefined ? [inRepo] : all;
+		};
+		const dirs = [...new Set(reviewerCwds(input).flatMap((cwd) => dirsOf(cwd === undefined ? ctx.cwd : resolve(ctx.cwd, cwd))))];
+		// Outside a folder of repositories each checkout keeps its own records (its git common dir).
+		const rounds = Math.max(0, ...dirs.map((dir) => branchRounds(dir, kind === "workspace" ? ctx.cwd : dir, options.reviewsRoot)));
+		const how = `the run_verification tool (or: ${commands.map((c) => `\`${c}\``).join(", ")})`;
+		return checkReviewDispatch({ unverified, owed: commands, verifyLine: how, rounds }) ?? { action: "allow" };
+	}
+
+	pi.registerCommand("waive-review", {
+		description: "Waive the review gate for the current HEAD: landing that exact commit without a reviewer Yes then asks you",
+		handler: async (_args, ctx) => {
+			// Print and JSON runs (and a pi started by a tool or another pi) have no UI: there, the waiver isn't the user's word.
+			if (!ctx.hasUI) return;
+			const result = waiveReview(ctx.cwd, { promptId: `${session}-${prompt}-waiver`, run: "user-waiver" }, options.reviewsRoot, ctx.cwd);
+			const done = result.waived.map((w) => `${w.sha.slice(0, 7)}${w.branch ? ` (${w.branch})` : ""}${relative(ctx.cwd, w.dir) === "" ? "" : ` in ${relative(ctx.cwd, w.dir)}`}`);
+			if (done.length > 0) ctx.ui.notify(`Review gate: Waived by you for ${done.join(", ")}. Landing that exact commit asks you to confirm; any later change needs a review or another waiver.`, "info");
+			if (result.problems.length > 0) ctx.ui.notify(`Review gate: ${result.problems.join("; ")}.`, "warning");
+		},
+	});
 
 	pi.on("tool_result", async (event, ctx) => {
 		// A PR/MR the agent opened makes later pushes to its branch landings (review gate).
@@ -299,6 +342,22 @@ function toplevel(dir: string): string | undefined {
 function within(parent: string, child: string): boolean {
 	const rel = relative(parent, child);
 	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/** The agents a pi-subagents call starts: a single `agent`, parallel `tasks` or a `chain`. */
+function subagentAgents(input: Record<string, unknown>): string[] {
+	const steps = [input, ...(Array.isArray(input.tasks) ? input.tasks : []), ...(Array.isArray(input.chain) ? input.chain : [])];
+	return steps.flatMap((step) => (step && typeof step === "object" && typeof (step as { agent?: unknown }).agent === "string" ? [(step as { agent: string }).agent] : []));
+}
+
+/** The `cwd` each `reviewer` step of a pi-subagents call runs in: its own, else the call's (undefined: the session folder). */
+function reviewerCwds(input: Record<string, unknown>): Array<string | undefined> {
+	const top = typeof input.cwd === "string" ? input.cwd : undefined;
+	const steps = [input, ...(Array.isArray(input.tasks) ? input.tasks : []), ...(Array.isArray(input.chain) ? input.chain : [])];
+	return steps.flatMap((step) => {
+		const s = step as { agent?: unknown; cwd?: unknown } | null;
+		return s && typeof s === "object" && s.agent === "reviewer" ? [typeof s.cwd === "string" ? s.cwd : top] : [];
+	});
 }
 
 /** A root's guard config (the session folder's, or a workspace repository's); loosening only in a trusted project. */
