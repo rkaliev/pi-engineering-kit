@@ -13,7 +13,7 @@
 import { resolve } from "node:path";
 import { projectFeedbackConfig, projectModes } from "../extensions/lib/pr-feedback.ts";
 import { resolveModes } from "../extensions/lib/modes.ts";
-import { NOTE, watch, writeWatchRecord, type WatchEvent } from "../extensions/lib/pr-watch.ts";
+import { modesKey, NOTE, watch, writeWatchRecord, type WatchEvent } from "../extensions/lib/pr-watch.ts";
 import { readReviews } from "../extensions/lib/reviews.ts";
 
 function arg(name: string): string | undefined {
@@ -30,6 +30,9 @@ const pr = Number(arg("--pr"));
 const noConfig = process.argv.includes("--no-config");
 const given = ["--checks", "--review", "--review-check"].some((f) => process.argv.includes(f));
 const modes = given ? resolveModes({ checks: arg("--checks"), review: arg("--review"), reviewCheck: arg("--review-check") }) : noConfig ? undefined : projectModes(dir, ".pi");
+const decidedBy = modesKey(modes ?? { checks: "local", review: "local" });
+// Known PR: a record from the start, so a Stop before the first read already sees the watcher.
+if (Number.isInteger(pr) && pr > 0) writeWatchRecord(dir, { pr, head: "", pid: process.pid, at: Date.now(), modes: decidedBy });
 let event: WatchEvent;
 try {
 	event = await watch({
@@ -50,5 +53,5 @@ try {
 	const message = error instanceof Error ? error.message : String(error);
 	event = { schemaVersion: 1, event: "blocked", eventId: "", ack: arg("--ack") ?? "", reason: `watcher error: ${message}`, pr: null, url: null, head: null, checks: { state: null, failed: [], pending: 0, total: 0 }, open: [], problems: [], note: NOTE };
 }
-if (event.pr !== null && event.head !== null) writeWatchRecord(dir, { pr: event.pr, head: event.head, event: event.event, pid: process.pid, at: Date.now() });
+if (event.pr !== null && event.head !== null) writeWatchRecord(dir, { pr: event.pr, head: event.head, event: event.event, pid: process.pid, at: Date.now(), modes: decidedBy });
 console.log(JSON.stringify(event, null, 2));

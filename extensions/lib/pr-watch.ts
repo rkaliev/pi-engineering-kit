@@ -26,6 +26,13 @@ export interface WatchRecord {
 	event?: EventName;
 	pid: number;
 	at: number;
+	/** The gate modes the watcher decides by (`modesKey`): a watcher run with other modes doesn't speak for the session. */
+	modes?: string;
+}
+
+/** The gate modes as one comparable word: `checks/review/reviewCheck`. */
+export function modesKey(m: { checks: string; review: string; reviewCheck?: string }): string {
+	return `${m.checks}/${m.review}/${m.reviewCheck ?? ""}`;
 }
 
 /** Where watch records live: per repository (its git common dir, so a worktree or subfolder finds them) and PR. */
@@ -77,6 +84,7 @@ export function readWatchRecord(repoDir: string, pr: number, root?: string): Wat
 	try {
 		const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<WatchRecord>;
 		if (typeof raw.pr !== "number" || typeof raw.head !== "string" || typeof raw.pid !== "number" || typeof raw.at !== "number") return undefined;
+		if (raw.modes !== undefined && typeof raw.modes !== "string") return undefined;
 		return raw as WatchRecord;
 	} catch {
 		return undefined;
@@ -91,8 +99,10 @@ export const RECORD_STALE_MS = 5 * 60_000;
  * within `RECORD_STALE_MS`), whatever head it last saw, since it follows the PR by number; or one that gave a final
  * event for `head` itself.
  */
-export function watchSettled(rec: WatchRecord | undefined, head: string, alive: (pid: number) => boolean, now = Date.now()): boolean {
+export function watchSettled(rec: WatchRecord | undefined, head: string, alive: (pid: number) => boolean, now = Date.now(), modes?: string): boolean {
 	if (rec === undefined) return false;
+	// A watcher waiting by other modes (a repository's own, not the session folder's) may say ready without the review.
+	if (modes !== undefined && rec.modes !== modes) return false;
 	if (rec.event !== undefined) return rec.head === head && TERMINAL.has(rec.event);
 	return Number.isInteger(rec.pid) && rec.pid > 0 && now - rec.at <= RECORD_STALE_MS && alive(rec.pid);
 }
@@ -265,7 +275,7 @@ export async function watch(opts: {
 				headSeenAt = now();
 			}
 			// Refreshed on every read: a record that stops being refreshed is a watcher that stopped.
-			if (head !== null && opts.onRecord) opts.onRecord({ pr: state.pr ?? number ?? 0, head, pid: process.pid, at: now() });
+			if (head !== null && opts.onRecord) opts.onRecord({ pr: state.pr ?? number ?? 0, head, pid: process.pid, at: now(), modes: modesKey(opts.modes ?? { checks: "local", review: "local" }) });
 			const asksYes = opts.modes?.checks === "ci" && opts.modes.review === "local" && opts.yesFor !== undefined;
 			const modes = asksYes ? { ...opts.modes!, yesOnHead: opts.yesFor!(state.head) } : opts.modes;
 			const found = decide(state, { acked, headSeenAt, now: now(), quietMs: opts.quietMs, modes });
@@ -280,3 +290,4 @@ export async function watch(opts: {
 		state = read(number);
 	}
 }
+

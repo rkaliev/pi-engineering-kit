@@ -2004,7 +2004,7 @@ test("sent-commit gate: an unresolvable source and a working tree that differs f
 	const r = repo();
 	const missing = { fastAt: () => "the fast checks pass on it", verifyLine: "the checks" };
 	const fork = checkFastLanding("gh pr create --head someone:feat/zzz --fill", r.dir, { fastAt: () => true as const, verifyLine: "x" });
-	assert.equal(fork?.action, "block");
+	assert.equal(fork?.action, "confirm", "round 2, Q13: it asks, as the plan said");
 	assert.match(fork!.reason!, /can't resolve/);
 	writeFileSync(join(r.dir, "scratch.ts"), "x\n");
 	const dirty = checkFastLanding("git push -u origin feat/a", r.dir, missing);
@@ -2013,4 +2013,41 @@ test("sent-commit gate: an unresolvable source and a working tree that differs f
 	const all = checkFastLanding("git push -u origin feat/a", r.dir, { ...missing, label: "Checks", rest: "" });
 	assert.match(all!.reason!, /^Checks: /);
 	assert.doesNotMatch(all!.reason!, /CI runs the rest/);
+});
+
+// ---- Round 2 fixes (0.45.0) ----
+
+test("sent-commit gate: a merge before the push in one command asks for the push on its own (round 2, Q2)", () => {
+	const r = repo();
+	const d = checkFastLanding("git fetch origin && git merge origin/main && git push", r.dir, { fastAt: () => true as const, verifyLine: "x" });
+	assert.equal(d?.action, "block");
+	assert.match(d!.reason!, /may commit or move a ref/);
+});
+
+test("sent-commit gate: an unresolvable source asks; a PR head's owner is dropped (round 2, Q13)", () => {
+	const r = repo();
+	const ok = { fastAt: () => true as const, verifyLine: "x" };
+	assert.equal(checkFastLanding("gh pr create --head someone:feat/a --fill", r.dir, ok), undefined, "owner:branch names the local branch");
+	const d = checkFastLanding("gh pr create --head someone:feat/zzz --fill", r.dir, ok);
+	assert.equal(d?.action, "confirm");
+	assert.match(d!.reason!, /can't resolve/);
+});
+
+test("sent-commit gate: files the key doesn't read aren't named as the difference (round 2, Q14)", () => {
+	const r = repo();
+	writeFileSync(join(r.dir, "notes.md"), "x\n");
+	const d = checkFastLanding("git push -u origin feat/a", r.dir, { fastAt: () => "the checks pass on it", verifyLine: "x", keyed: (_where: string, path: string) => !path.endsWith(".md") });
+	assert.doesNotMatch(d!.reason!, /notes\.md|differs/);
+});
+
+test("baseChecks: under checks: ci a Yes lands on the base only once every check passed on the commit (round 2 decision)", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	const options = { ...OPTIONS, prWithoutYes: true };
+	assert.equal(r.check("git push origin feat/a:main", options), undefined, "a Yes alone, as today");
+	const missing = r.check("git push origin feat/a:main", { ...options, baseChecks: () => "the checks pass on it" });
+	assert.equal(action(missing), "block");
+	assert.match(String((missing as { reason?: string }).reason), /lands on the base once the checks pass on it/);
+	assert.equal(r.check("git push origin feat/a:main", { ...options, baseChecks: () => true as const }), undefined);
+	assert.equal(r.check("git push origin feat/a", { ...options, baseChecks: () => "the checks pass on it" }), undefined, "a PR branch isn't the base");
 });

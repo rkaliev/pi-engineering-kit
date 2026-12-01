@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Item, PrState } from "../extensions/lib/pr-feedback.ts";
-import { decide, eventId, readWatchRecord, watch, watchSettled, writeWatchRecord } from "../extensions/lib/pr-watch.ts";
+import { decide, eventId, modesKey, readWatchRecord, watch, watchSettled, writeWatchRecord } from "../extensions/lib/pr-watch.ts";
+import { gitlabUnwatched } from "../extensions/lib/ci.ts";
 import { projectModes } from "../extensions/lib/pr-feedback.ts";
 
 const QUIET = 120_000;
@@ -484,4 +485,57 @@ test("pr-watch script: --checks, --review and --review-check override the projec
 	const fake = fakeGhSequence([pull({ head: "aaa111" })]);
 	const r = spawnSync(process.execPath, [script, "--repo", repo, "--pr", "48", "--timeout", "0.3", "--interval", "0.05", "--quiet", "0.001", "--checks", "local", "--review", "local"], { encoding: "utf8", env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, TMPDIR: tmp } });
 	assert.equal((JSON.parse(r.stdout) as { event: string }).event, "ready", "the session's review: local, not the file's server");
+});
+
+test("watch records: a record of a watcher with other gate modes doesn't speak for the session (round 2, Q1)", () => {
+	const now = 10_000_000;
+	const alive = () => true;
+	const rec = { pr: 7, head: "abc123", pid: 4242, at: now, modes: "local/local/" };
+	assert.equal(watchSettled(rec, "abc123", alive, now, "local/local/"), true);
+	assert.equal(watchSettled(rec, "abc123", alive, now, "local/server/"), false);
+	assert.equal(watchSettled({ ...rec, event: "ready" as const }, "abc123", alive, now, "ci/local/"), false);
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: now }, "abc123", alive, now, "ci/local/"), false, "a record that names no modes");
+	assert.equal(modesKey({ checks: "ci", review: "server", reviewCheck: "AI review" }), "ci/server/AI review");
+});
+
+test("watch records: a records folder that is a link is neither written nor read (round 2, Q9)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-own-"));
+	made.push(repo);
+	spawnSync("git", ["init", "-q"], { cwd: repo });
+	const real = mkdtempSync(join(tmpdir(), "watch-own-real-"));
+	made.push(real);
+	const link = join(mkdtempSync(join(tmpdir(), "watch-own-link-")), "records");
+	made.push(dirname(link));
+	symlinkSync(real, link);
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, link);
+	assert.deepEqual(readdirSync(real), [], "nothing written through the link");
+	writeFileSync(join(real, "planted.json"), "{}");
+	assert.equal(readWatchRecord(repo, 7, link), undefined);
+});
+
+test("pr-watch script: with --pr it leaves a no-event record before its first read (round 2, Q10)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-start-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "feat/x"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	const tmp = mkdtempSync(join(tmpdir(), "watch-start-tmp-"));
+	made.push(tmp);
+	const script = resolve(import.meta.dirname, "..", "scripts", "pr-watch.ts");
+	// A gh that hangs: the first read never finishes before the script is killed.
+	const dir = mkdtempSync(join(tmpdir(), "watch-start-gh-"));
+	made.push(dir);
+	writeFileSync(join(dir, "gh"), "#!/bin/sh\nsleep 30\n");
+	chmodSync(join(dir, "gh"), 0o755);
+	spawnSync(process.execPath, [script, "--repo", repo, "--pr", "48", "--checks", "ci", "--review", "local"], { encoding: "utf8", timeout: 1500, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TMPDIR: tmp } });
+	const record = readWatchRecord(repo, 48, join(tmp, "eng-kit", "pr-watch"));
+	assert.equal(record?.event, undefined);
+	assert.equal(record?.modes, "ci/local/");
+});
+
+test("gitlabUnwatched: any .gitlab-ci.yml counts; a push to the base doesn't need the watch (round 2, Q3)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "gitlab-any-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"], ["remote", "add", "origin", "git@gitlab.example.com:o/r.git"]]) spawnSync("git", args, { cwd: repo });
+	writeFileSync(join(repo, ".gitlab-ci.yml"), "test:\n  script:\n    - npm test\n");
+	assert.equal(gitlabUnwatched([{ dir: repo, branch: "feat/x" }], []).length, 1, "branch pipelines count too");
+	assert.equal(gitlabUnwatched([{ dir: repo, branch: "main" }], []).length, 0, "the base");
 });

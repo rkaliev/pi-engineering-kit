@@ -24,13 +24,13 @@ import { basename, isAbsolute, join as joinPath, relative, resolve } from "node:
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readProjectJson } from "./lib/config.ts";
 import { checkCommand, checkPath, type GuardConfig, type GuardDecision } from "./lib/patterns.ts";
-import { resolveFastCommands, resolveVerifyCommands } from "./lib/commands.ts";
+import { resolveFastCommands, resolveIgnore, resolveVerifyCommands } from "./lib/commands.ts";
 import { branchRounds, checkFastLanding, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, waiveReview } from "./lib/reviews.ts";
 import { resolveModes } from "./lib/modes.ts";
 import { canonical, projectRepos } from "./lib/repos.ts";
 import { guardBaseline, guardScope, hooksPaths, isGuardBaseline, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./lib/scope.ts";
 import { verifyState } from "./lib/verify-state.ts";
-import { cleanAt } from "./lib/worktree.ts";
+import { cleanAt, ignoredPath } from "./lib/worktree.ts";
 import { appendSessionSnapshot, appendUsage, branchSummary, formatTokens, summaryLine, type Tokens } from "./lib/usage.ts";
 import { checkWorkDocs, currentBranch, WORK_DOC_DIRS } from "./lib/workdocs.ts";
 
@@ -162,18 +162,21 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 		if (decision.action !== "block") decision = join(decision, checkWaiverLaunch(subject));
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const gate = { missing: "confirm" as const, waiver: 'by confirming, for one commit with /waive-review (its landing then asks), or with "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifyState.verifiedAt?.(ctx, where, sha) ?? "the checks pass on it: run the run_verification tool", prWithoutYes: config.review === "server" || config.checks === "ci" };
+			const gate = { missing: "confirm" as const, waiver: 'by confirming, for one commit with /waive-review (its landing then asks), or with "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifyState.verifiedAt?.(ctx, where, sha) ?? "the checks pass on it: run the run_verification tool", prWithoutYes: config.review === "server" || config.checks === "ci", baseChecks: config.checks === "ci" ? (where: string, sha: string) => verifyState.sentAt?.(ctx, where, sha, false) ?? "the checks pass on it" : undefined };
 			decision = join(decision, checkReview(subject, ctx.cwd, project, gate, options.reviewsRoot));
 		}
 		// The gate modes check the commit a push or a new PR sends: the fast tier under checks: ci, every check under
 		// review: server alone (the server reviews, but nothing unchecked leaves).
 		if (decision.action !== "block" && (config.checks === "ci" || config.review === "server")) {
 			const ci = config.checks === "ci";
-			const { commands } = resolveVerifyCommands(project);
+			const { commands, error } = resolveVerifyCommands(project);
 			const tier = ci ? resolveFastCommands(project, commands).fast : commands;
+			const ignore = resolveIgnore(project);
 			const verifyLine = `the run_verification tool${tier.length < commands.length ? ` with only: ${JSON.stringify(tier)}` : ""}`;
 			const sentAt = (where: string, sha: string) => verifyState.sentAt?.(ctx, where, sha, ci) ?? (ci ? "the fast checks pass on it" : "the checks pass on it");
-			const gate = checkFastLanding(subject, ctx.cwd, { fastAt: sentAt, verifyLine, label: ci ? "Fast checks" : "Checks", rest: ci ? " CI runs the rest." : "", verify: resolveVerifyCommands(project, { detect: false }).commands, powershell });
+			const keyed = (where: string, path: string) => !ignoredPath(project, relative(project, joinPath(where, path)).replaceAll("\\", "/"), ignore);
+			// With nothing to check, there is no sent commit to judge (the verify gate's rule).
+			const gate = commands.length === 0 && !error ? undefined : checkFastLanding(subject, ctx.cwd, { fastAt: sentAt, verifyLine, label: ci ? "Fast checks" : "Checks", rest: ci ? " CI runs the rest." : "", verify: resolveVerifyCommands(project, { detect: false }).commands, powershell, keyed });
 			// pi asks where Claude Code refuses, as the review gate does: the user may send it as it is.
 			if (gate) decision = join(decision, { action: "confirm", reason: gate.reason });
 			else if (commands.length === 0 && SENDS.test(subject) && !fastNoted) {

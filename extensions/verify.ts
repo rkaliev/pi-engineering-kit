@@ -31,7 +31,7 @@ import { guardScope } from "./lib/scope.ts";
 import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./lib/pr-feedback.ts";
 import { gitlabUnwatched, mrWatchedAfter } from "./lib/ci.ts";
 import { type Modes, resolveModes } from "./lib/modes.ts";
-import { readWatchRecord, watchSettled } from "./lib/pr-watch.ts";
+import { modesKey, readWatchRecord, watchSettled } from "./lib/pr-watch.ts";
 import { touchedPrs } from "./lib/reviews.ts";
 import { verifyState } from "./lib/verify-state.ts";
 import { callChangesSplit, commitTree, contentKey, ignoredPath, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./lib/worktree.ts";
@@ -123,8 +123,9 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 
 	/** When `passed` covers every fast command, `keyTree`'s content key with them is the fast tier's (checks: "ci"). */
 	const keyFast = (passed: string[], all: string[], ctx: ExtensionContext, keyTree?: Tree) => {
-		// Only checks: ci reads the fast key: elsewhere it would be a second hash of the same tree on every green run.
-		if (sessionModes(ctx).checks !== "ci") return;
+		// Only checks: ci reads the fast key: elsewhere it would be a second hash of the same tree on every green run. A
+		// verify.json that lists `fast` keys it too, for a guard judging by another folder's modes (a subagent's checkout).
+		if (sessionModes(ctx).checks !== "ci" && readProjectJson<VerifyConfig>(ctx.cwd, "verify").fast === undefined) return;
 		const { fast } = resolveFastCommands(ctx.cwd, all);
 		if (fast.length === 0 || !fast.every((c) => passed.includes(c)) || !keyTree || gitOff) return;
 		fastKey = contentKey(ctx.cwd, keyTree, fast, { ignore: resolveIgnore(ctx.cwd) });
@@ -534,7 +535,7 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 		if (mustWatch) {
 			// Without the feedback gate's notices, facts the watch requirement couldn't collect are still the user's to know.
 			if (!config.enabled) notes.push(...found.errors.map((e) => `PR watch not checked: ${e}`));
-			const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, options.watchRoot), p.head, alive));
+			const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, options.watchRoot), p.head, alive, Date.now(), modesKey(modes)));
 			// A GitLab repository with merge request pipelines: the prompt's pushes there need `glab ci status --live` after them.
 			const mrs = gitlabUnwatched(prTouched, mrWatched);
 			const key = [...unwatched.map((p) => `${p.pr}@${p.head}`), ...mrs.map((m) => `mr:${m.dir}@${m.branch ?? ""}`)].sort().join(",");

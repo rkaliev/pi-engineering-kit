@@ -186,9 +186,19 @@ export function mrWatchedAfter(shell: string, cwd: string, touched: Array<{ dir:
 	return seen === undefined || kept.includes(seen) ? kept : [...kept, seen];
 }
 
+/** The repository's base branch: what `origin/HEAD` names, else `main` or `master` when one exists. */
+function baseOf(top: string): string | undefined {
+	const head = spawnSync("git", ["-C", top, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { encoding: "utf8", timeout: 5000 });
+	if (head.status === 0) return head.stdout.trim().replace(/^origin\//, "");
+	for (const name of ["main", "master"]) {
+		if (spawnSync("git", ["-C", top, "rev-parse", "--verify", "--quiet", `refs/heads/${name}`], { timeout: 5000 }).status === 0) return name;
+	}
+	return undefined;
+}
+
 /**
- * The branches a prompt pushed in a GitLab repository whose CI runs on merge requests (its `origin` isn't on GitHub, and
- * its `.gitlab-ci.yml` names merge requests: `prTriggered`), with no pipeline watch after the push (`watched`).
+ * The branches other than the base a prompt pushed in a GitLab repository (its `origin` isn't on GitHub, and it has a
+ * `.gitlab-ci.yml`), with no pipeline watch after the push (`watched`).
  */
 export function gitlabUnwatched(touched: Array<{ dir: string; branch?: string }>, watched: string[]): Array<{ dir: string; branch?: string }> {
 	return touched.flatMap((t) => {
@@ -196,6 +206,9 @@ export function gitlabUnwatched(touched: Array<{ dir: string; branch?: string }>
 		if (top === undefined || watched.includes(top)) return [];
 		const remote = spawnSync("git", ["-C", top, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 5000 });
 		if (remote.status === 0 && /github\.com/i.test(remote.stdout)) return [];
-		return prTriggered(top).includes(".gitlab-ci.yml") ? [{ dir: top, branch: t.branch }] : [];
+		// Any pipeline counts (user decision 2026-12-01): branch pipelines show on the merge request too. A push to the base
+		// is the base's own business.
+		if (!existsSync(join(top, ".gitlab-ci.yml")) || (t.branch !== undefined && t.branch === baseOf(top))) return [];
+		return [{ dir: top, branch: t.branch }];
 	});
 }

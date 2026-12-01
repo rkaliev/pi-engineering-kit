@@ -4,7 +4,7 @@ The watcher waits on a GitHub PR and returns one JSON event when the PR needs a 
 
 ## Start and relaunch
 
-Call the `watch_pr` tool (`pr`, `branch`, `ack`, `timeout` are optional) and end the turn; it returns at once, and the event arrives as a message that wakes you. One watcher runs per session. Never `sleep` or poll with `gh` yourself. `ack` takes the handled event's `ack` field as it is: it holds every id handled so far, so old evidence doesn't come back. The same watcher runs as `node "<kit root>/scripts/pr-watch.ts"` from a shell.
+Call the `watch_pr` tool (`pr`, `repo`, `branch`, `ack`, `timeout` are optional; `repo` is the repository's folder in a folder of repositories) and end the turn; it returns at once, and the event arrives as a message that wakes you. One watcher runs per repository and PR, with the session's gate modes. Never `sleep` or poll with `gh` yourself. `ack` takes the handled event's `ack` field as it is: it holds every id handled so far, so old evidence doesn't come back. The same watcher runs as `node "<kit root>/scripts/pr-watch.ts"` from a shell.
 
 ## The event
 

@@ -45,7 +45,7 @@ Push the work branch and open the PR yourself at that point (step 3); merging, k
 ## After a push
 
 When the user wants CI followed, and always under `checks: ci` or `review: server` (the kit sends you back until a watcher follows the PR):
-- GitHub: call `watch_pr`, then end the turn; its event wakes you ([references/pr-watch.md](references/pr-watch.md)). On `review-due`, review that head (requesting-code-review), then relaunch. Elsewhere: `glab ci status --live`, in the background. Never a polling loop.
+- GitHub: call `watch_pr`, then end the turn; its event wakes you ([references/pr-watch.md](references/pr-watch.md)). On `review-due`, review that head (requesting-code-review), then relaunch. Elsewhere: `glab ci status --live` as a bash call, which waits until the pipeline ends. Never a polling loop.
 - Every required check counts, not only the ones you ran locally; an empty or partial list on the current head is no result yet.
 - A failing check gets a root cause first (systematic-debugging), then a fix, commit and push. At most two attempts per check; then stop and ask. Each fix pushed to an open PR moves its head past the reviewed commit: run requesting-code-review on the new head before you call the PR ready.
 - Review feedback goes through receiving-code-review; don't keep pushing around it.
