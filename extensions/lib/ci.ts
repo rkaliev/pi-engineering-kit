@@ -34,6 +34,48 @@ export function findCiFiles(cwd: string): string[] {
 	return files.sort();
 }
 
+/**
+ * The CI files that run on pull or merge requests: a GitHub workflow whose top-level `on:` names `pull_request` or
+ * `pull_request_target` (inline, as a list item or as a key), a `.gitlab-ci.yml` that names `merge_request_event` or
+ * `merge_requests`. Read as text without a YAML parser, comments dropped.
+ */
+export function prTriggered(cwd: string): string[] {
+	return findCiFiles(cwd).filter((file) => {
+		let text: string;
+		try {
+			text = readFileSync(join(cwd, file), "utf8");
+		} catch {
+			return false;
+		}
+		const lines = text
+			.split(/\r?\n/)
+			.map((l) => l.replace(/(^|\s)#.*$/, ""))
+			.filter((l) => l.trim() !== "");
+		if (file.startsWith(".github/workflows/")) return workflowOnPr(lines);
+		if (file === ".gitlab-ci.yml") return lines.some((l) => /\bmerge_request_event\b|\bmerge_requests\b/.test(l));
+		return false;
+	});
+}
+
+const ON_KEY = /^["']?on["']?\s*:/;
+
+/** Whether a workflow's `on:` (inline, or its block's first level) names a pull request event. */
+function workflowOnPr(lines: string[]): boolean {
+	const at = lines.findIndex((l) => ON_KEY.test(l));
+	if (at < 0) return false;
+	const inline = lines[at]!.replace(ON_KEY, "");
+	if (inline.trim() !== "") return /\bpull_request(_target)?\b/.test(inline);
+	let indent: number | undefined;
+	for (const line of lines.slice(at + 1)) {
+		const lead = line.length - line.trimStart().length;
+		// The next top-level key ends the block.
+		if (lead === 0) break;
+		indent ??= lead;
+		if (lead === indent && /^(-\s*)?["']?pull_request(_target)?["']?\s*(:|$)/.test(line.trimStart())) return true;
+	}
+	return false;
+}
+
 /** A parsed `turbo run` invocation: its task list and whether any flag narrows or changes what it runs. */
 interface TurboRun {
 	tasks: string[];
