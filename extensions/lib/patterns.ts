@@ -1,3 +1,4 @@
+import type { ChecksMode, ReviewMode } from "./modes.ts";
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -26,6 +27,10 @@ export interface GuardConfig {
 	workDocs?: string[];
 	/** Code reaches the base branch only with a passing reviewer verdict for it. `false` turns the check off. */
 	reviewGate?: boolean;
+	/** The gate modes (lib/modes.ts); absent means "local". */
+	checks?: ChecksMode;
+	review?: ReviewMode;
+	reviewCheck?: string;
 	/** The file this config was read from, as the reasons name it (default `.pi/guard.json`). */
 	label?: string;
 	/** For a combined config (lib/scope.ts): the file each `block`/`confirm` rule came from. */

@@ -22,6 +22,7 @@ import { readProjectJson } from "./lib/config.ts";
 import { checkCommand, checkPath, type GuardConfig, type GuardDecision } from "./lib/patterns.ts";
 import { resolveVerifyCommands } from "./lib/commands.ts";
 import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, waiveReview } from "./lib/reviews.ts";
+import { resolveModes } from "./lib/modes.ts";
 import { canonical, projectRepos } from "./lib/repos.ts";
 import { guardBaseline, guardScope, hooksPaths, isGuardBaseline, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./lib/scope.ts";
 import { verifyState } from "./lib/verify-state.ts";
@@ -366,6 +367,8 @@ function loadConfig(ctx: ExtensionContext, root = ctx.cwd, project = ctx.cwd, tr
 	const label = root === project ? GUARD_FILE : `${relative(project, root)}/${GUARD_FILE}`;
 	const raw = readProjectJson<GuardConfig>(root, "guard");
 	if (raw.error && ctx.hasUI) ctx.ui.notify(`Guard config ignored: ${raw.error}`, "warning");
+	const modes = resolveModes(raw as Record<string, unknown>);
+	if (ctx.hasUI) for (const problem of modes.problems) ctx.ui.notify(`Guard: ${label}: ${problem}`, "warning");
 	const regexes = (value: unknown) =>
 		strings(value).filter((source) => {
 			try {
@@ -384,6 +387,10 @@ function loadConfig(ctx: ExtensionContext, root = ctx.cwd, project = ctx.cwd, tr
 		allow: trusted ? regexes(raw.allow) : [],
 		workDocs: trusted && Array.isArray(raw.workDocs) ? strings(raw.workDocs) : undefined,
 		reviewGate: !(trusted && raw.reviewGate === false),
+		// The modes loosen the gates, so only a trusted project's count, as `allow` and `reviewGate` do.
+		checks: trusted ? modes.checks : "local",
+		review: trusted ? modes.review : "local",
+		reviewCheck: trusted ? modes.reviewCheck : undefined,
 	};
 }
 

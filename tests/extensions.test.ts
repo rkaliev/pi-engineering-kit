@@ -2867,3 +2867,12 @@ test("run_verification runs alone, never beside another call of the same message
 	verify(pi);
 	assert.equal(tools.get("run_verification").executionMode, "sequential");
 });
+
+test("guard config: an unknown gate mode is reported and counts as local", async () => {
+	const dir = project({ ".pi/guard.json": JSON.stringify({ checks: "x", review: "server" }) });
+	const { pi, emit } = fakePi();
+	guard(pi);
+	const c = ctx(dir);
+	await emit("tool_call", { toolName: "read", input: { path: "README.md" } }, c);
+	assert.match(c.notes.join("\n"), /"checks" must be one of "local", "ci"; it counts as "local"/);
+});

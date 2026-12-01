@@ -1,3 +1,4 @@
+import { resolveFast } from "./modes.ts";
 import { type Dirent, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { readProjectJson } from "./config.ts";
@@ -10,6 +11,8 @@ export interface VerifyConfig {
 	ignore?: string[];
 	/** Per command, the globs of the files it checks; a command without an entry checks every file. */
 	paths?: unknown;
+	/** The fast tier: the commands a push needs under `checks: "ci"` (lib/modes.ts). */
+	fast?: unknown;
 }
 
 /** The project's verification config file, relative to the project. */
@@ -195,6 +198,13 @@ export function resolveVerifyCommands(cwd: string, options: { detect?: boolean }
 	if (options.detect === false) return { commands: [], source: "none" };
 	const detected = manifestCommands(cwd);
 	return detected.length > 0 ? { commands: detected, source: "detected" } : { commands: [], source: "none" };
+}
+
+/** The fast tier of `commands` (verify.json's `fast`, see lib/modes.ts), else every command. */
+export function resolveFastCommands(cwd: string, commands: string[]): { fast: string[]; problems: string[] } {
+	const config = readProjectJson<VerifyConfig>(cwd, "verify");
+	if (config.error) return { fast: commands, problems: [] };
+	return resolveFast(commands, config.fast);
 }
 
 /** Pull verifying commands (test/typecheck/lint/build) out of a "## Commands"-style section. */
