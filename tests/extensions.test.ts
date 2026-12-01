@@ -12,6 +12,7 @@ import init from "../extensions/init.ts";
 import models from "../extensions/models.ts";
 import verify from "../extensions/verify.ts";
 import { verifyState } from "../extensions/lib/verify-state.ts";
+import { writeWatchRecord } from "../extensions/lib/pr-watch.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
 const made: string[] = [];
@@ -2875,4 +2876,166 @@ test("guard config: an unknown gate mode is reported and counts as local", async
 	const c = ctx(dir);
 	await emit("tool_call", { toolName: "read", input: { path: "README.md" } }, c);
 	assert.match(c.notes.join("\n"), /"checks" must be one of "local", "ci"; it counts as "local"/);
+});
+
+// ---------- Gate modes (0.45.0) ----------
+
+/**
+ * A repository with a bare remote, on branch feat/a one commit ahead of main, with the given `.pi` guard and verify
+ * configs, and the guard and verify extensions on one fake pi.
+ */
+async function modeRepo(guardJson: Record<string, unknown>, verifyJson?: Record<string, unknown>, opts: { trusted?: boolean } = {}) {
+	const dir = temp("pi-modes-");
+	const remote = temp("pi-modes-remote-");
+	const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout.trim();
+	spawnSync("git", ["init", "-q", "--bare", "-b", "main"], { cwd: remote });
+	git("init", "-q", "-b", "main");
+	git("config", "user.email", "t@example.com");
+	git("config", "user.name", "t");
+	mkdirSync(join(dir, ".pi"));
+	writeFileSync(join(dir, ".pi", "guard.json"), JSON.stringify(guardJson));
+	if (verifyJson) writeFileSync(join(dir, ".pi", "verify.json"), JSON.stringify(verifyJson));
+	writeFileSync(join(dir, "README.md"), "x\n");
+	git("add", "-A");
+	git("commit", "-qm", "init");
+	git("remote", "add", "origin", remote);
+	git("push", "-q", "origin", "main");
+	git("switch", "-qc", "feat/a");
+	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+	git("add", "-A");
+	git("commit", "-qm", "feat: a");
+	const watchRoot = temp("pi-modes-watch-");
+	const g = fakePi();
+	guard(g.pi, { reviewsRoot: temp("pi-modes-reviews-") });
+	verify(g.pi, { watchRoot });
+	const at = (o: Parameters<typeof ctx>[1] = {}) => ctx(dir, { trusted: opts.trusted, ...o });
+	await g.emit("session_start", { reason: "startup" }, at());
+	/** A shell call the guard judges: its result, what the user was asked, and the notes shown. */
+	const bash = async (command: string, o: Parameters<typeof ctx>[1] = {}) => {
+		const c = at({ confirm: false, ...o });
+		const result = await g.emit("tool_call", { toolName: "bash", toolCallId: `b${Math.random()}`, input: { command } }, c);
+		return { result, asked: c.asked.join("\n"), notes: c.notes.join("\n") };
+	};
+	const ran = (command: string, during = () => {}) => bashCall(g.emit, at(), command, false, during);
+	const edit = async (file: string, content: string) => {
+		writeFileSync(join(dir, file), content);
+		await g.emit("tool_result", { toolName: "edit", input: { path: file }, isError: false }, at());
+	};
+	/** agent_end, and the follow-up it sent, if any. */
+	const end = async () => {
+		const before = g.sent.length;
+		await g.emit("agent_end", { messages: [] }, at());
+		return g.sent.slice(before).map((s) => String(s.message.content)).join("\n");
+	};
+	return { dir, git, g, at, bash, ran, edit, end, watchRoot };
+}
+const PUSH_A = "git push -u origin feat/a";
+
+test("checks: ci (pi) — agent_end sends no follow-up for unverified edits; checks: local, or an untrusted project, still does", async () => {
+	const ci = await modeRepo({ checks: "ci" }, { commands: ["npm test"] });
+	await ci.edit("a.ts", "export const a = 2;\n");
+	assert.equal(await ci.end(), "");
+	const local = await modeRepo({}, { commands: ["npm test"] });
+	await local.edit("a.ts", "export const a = 2;\n");
+	assert.match(await local.end(), /Verify gate: files changed/);
+	const untrusted = await modeRepo({ checks: "ci" }, { commands: ["npm test"] }, { trusted: false });
+	await untrusted.edit("a.ts", "export const a = 2;\n");
+	assert.match(await untrusted.end(), /Verify gate: files changed/, "the modes loosen the gates: only a trusted project's count");
+});
+
+test("checks: ci (pi) — a push asks for the fast checks on the commit it sends", async () => {
+	const p = await modeRepo({ checks: "ci" }, { commands: ["npm test", "npm run lint"], fast: ["npm run lint"] });
+	const asked = await p.bash(PUSH_A);
+	assert.equal(asked.result?.block, true);
+	assert.match(asked.asked, /Fast checks: [0-9a-f]{7} goes to the remote once the fast checks pass on it: run the run_verification tool with only: \["npm run lint"\], then push again/);
+	assert.doesNotMatch(asked.asked, /npm test/);
+	assert.equal((await p.bash(PUSH_A, { hasUI: false })).result?.block, true, "no UI: blocked");
+	assert.equal((await p.bash(PUSH_A, { confirm: true })).result, undefined, "the user allows it");
+	await p.ran("npm run lint");
+	assert.equal((await p.bash(PUSH_A)).result, undefined, "the fast checks passed on HEAD's content");
+	await p.edit("a.ts", "export const a = 2;\n");
+	await p.ran("git commit -qam more", () => p.git("commit", "-qam", "more"));
+	assert.equal((await p.bash(PUSH_A)).result?.block, true, "a new commit after the run");
+	await p.g.tools.get("run_verification").execute("id", {}, undefined, undefined, p.at());
+	assert.equal((await p.bash(PUSH_A)).result, undefined, "a full run counts for the fast tier too");
+});
+
+test("checks: ci (pi) — the prompt's PR push needs a PR watcher before the run ends", async () => {
+	const p = await modeRepo({ checks: "ci" }, { commands: ["npm run lint"] });
+	// The PR feedback gate reads only repositories whose remote is on GitHub, and a PR whose head is the pushed branch.
+	p.git("remote", "set-url", "origin", "git@github.com:o/r.git");
+	const response = prOpen() as { data: { repository: { pullRequest: Record<string, unknown> } } };
+	// One object for both queries: no open items, so only the watch requirement can follow up.
+	Object.assign(response.data.repository.pullRequest, { comments: { totalCount: 0, nodes: [] }, isCrossRepository: false, headRepositoryOwner: { login: "o" }, headRepository: { nameWithOwner: "o/r" }, headRefName: "feat/a" });
+	const gh = prGh(response);
+	const pushed = () => p.g.emit("tool_result", { toolName: "bash", toolCallId: `p${Math.random()}`, input: { command: PUSH_A }, isError: false }, p.at());
+	await withGh(gh, async () => {
+		await pushed();
+		assert.match(await p.end(), /PR watch: PR #48 \(head abc123\) must be followed until CI report on the head\. Run the watch_pr tool/);
+		for (const [record, settled] of [
+			[{ pr: 48, head: "abc123", event: "ready" as const, pid: 1, at: 1 }, true],
+			[{ pr: 48, head: "old999", event: "ready" as const, pid: 1, at: 1 }, false],
+			[{ pr: 48, head: "abc123", pid: process.pid, at: 1 }, true],
+		] as const) {
+			await p.g.emit("input", { text: "go on", source: "interactive" }, p.at());
+			await pushed();
+			writeWatchRecord(p.dir, record, p.watchRoot);
+			assert.equal(/PR watch/.test(await p.end()), !settled, JSON.stringify(record));
+		}
+	});
+});
+
+test("review: server (pi) — a PR needs no Yes; landing on the base still asks", async () => {
+	const p = await modeRepo({ review: "server" });
+	assert.equal((await p.bash(["gh", "pr", "create", "--fill"].join(" "))).result, undefined);
+	const base = await p.bash("git push origin feat/a:main");
+	assert.equal(base.result?.block, true);
+	assert.match(base.asked, /reviewer/);
+});
+
+test("checks: ci (pi) — a reviewer dispatch owes only the fast commands", async () => {
+	const p = await modeRepo({ checks: "ci" }, { commands: ["npm test", "npm run lint"], fast: ["npm run lint"] });
+	await p.edit("a.ts", "export const a = 2;\n");
+	const reviewer = () => p.g.emit("tool_call", { toolName: "subagent", toolCallId: `s${Math.random()}`, input: { agent: "reviewer", task: "review" } }, p.at());
+	const refused = await reviewer();
+	assert.equal(refused?.block, true);
+	assert.match(refused.reason, /`npm run lint`/);
+	assert.doesNotMatch(refused.reason, /`npm test`/);
+	await p.ran("npm run lint");
+	assert.equal(await reviewer(), undefined, "the fast checks passed: the review starts, and CI runs the rest");
+});
+
+test("checks: ci (pi) — in a folder of repositories the folder's mode judges a repository's push", async () => {
+	const ws = project({ ".pi/guard.json": JSON.stringify({ checks: "ci" }), ".pi/verify.json": JSON.stringify({ commands: ["npm run lint"] }) });
+	const remote = temp("pi-modes-ws-remote-");
+	spawnSync("git", ["init", "-q", "--bare", "-b", "main"], { cwd: remote });
+	const a = join(ws, "a");
+	mkdirSync(join(a, ".pi"), { recursive: true });
+	const git = (...args: string[]) => spawnSync("git", args, { cwd: a, encoding: "utf8" }).stdout.trim();
+	git("init", "-q", "-b", "main");
+	git("config", "user.email", "t@example.com");
+	git("config", "user.name", "t");
+	writeFileSync(join(a, ".pi", "guard.json"), JSON.stringify({ checks: "local" }));
+	writeFileSync(join(a, "README.md"), "x\n");
+	git("add", "-A");
+	git("commit", "-qm", "init");
+	git("remote", "add", "origin", remote);
+	git("push", "-q", "origin", "main");
+	git("switch", "-qc", "feat/x");
+	const g = fakePi();
+	guard(g.pi, { reviewsRoot: temp("pi-modes-ws-reviews-") });
+	verify(g.pi);
+	await g.emit("session_start", { reason: "startup" }, ctx(ws));
+	const c = ctx(ws, { confirm: false });
+	const result = await g.emit("tool_call", { toolName: "bash", toolCallId: "w1", input: { command: "cd a && git push -u origin feat/x" } }, c);
+	assert.equal(result?.block, true, "the folder's checks: ci applies to a's push");
+	assert.match(c.asked.join("\n"), /Fast checks/);
+});
+
+test("checks: ci (pi) with no commands configured — a push passes, and a note says so once", async () => {
+	const p = await modeRepo({ checks: "ci" });
+	const first = await p.bash(PUSH_A);
+	assert.equal(first.result, undefined);
+	assert.match(first.notes, /no verification commands/);
+	assert.doesNotMatch((await p.bash(PUSH_A)).notes, /no verification commands/, "once");
 });

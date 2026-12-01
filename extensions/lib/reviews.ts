@@ -569,6 +569,7 @@ function launchesWaiver(text: string, depth: number): boolean {
 
 /**
  * Under `checks: "ci"`: a push or a new PR/MR is refused unless the fast checks passed on the commit it sends (`fastAt`).
+ * `verifyLine` says how to run them, as a phrase (see `DispatchState`).
  */
 export function checkFastLanding(command: string, cwd: string, projectDir: string, options: { fastAt: VerifiedAt; verifyLine: string; powershell?: boolean }): GuardDecision | undefined {
 	return judgeReadings(command, (text) => fastGate(text, cwd, options));
@@ -597,7 +598,7 @@ function fastGate(command: string, cwd: string, options: { fastAt: VerifiedAt; v
 				if (!sha) continue;
 				const verified = options.fastAt(where, sha);
 				if (verified === true || typeof verified === "object") continue;
-				return { action: "block", reason: `Fast checks: ${short(sha)} goes to the remote once ${verified}: run \`${options.verifyLine}\` as a command of its own, then push again. CI runs the rest.` };
+				return { action: "block", reason: `Fast checks: ${short(sha)} goes to the remote once ${verified}: run ${options.verifyLine}, then push again. CI runs the rest.` };
 			}
 		}
 	}

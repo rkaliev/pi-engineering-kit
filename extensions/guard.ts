@@ -13,6 +13,10 @@
  * A `reviewer` subagent call is blocked while the edits are unverified, and asks before a third round without a Yes.
  * `/waive-review` (typed by the user) records `Waived` for HEAD; a Yes carries to a conflict-free rebase of the same change
  * once the checks passed on it.
+ *
+ * The gate modes of a trusted `.pi/guard.json` (lib/modes.ts): under `checks: "ci"` a push or a new PR asks unless the fast
+ * checks passed on the commit it sends, and a reviewer waits only for them; under `checks: "ci"` or `review: "server"` a
+ * PR needs no local Yes (landing on the base still does).
  */
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -20,8 +24,8 @@ import { basename, isAbsolute, join as joinPath, relative, resolve } from "node:
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readProjectJson } from "./lib/config.ts";
 import { checkCommand, checkPath, type GuardConfig, type GuardDecision } from "./lib/patterns.ts";
-import { resolveVerifyCommands } from "./lib/commands.ts";
-import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, waiveReview } from "./lib/reviews.ts";
+import { resolveFastCommands, resolveVerifyCommands } from "./lib/commands.ts";
+import { branchRounds, checkFastLanding, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, waiveReview } from "./lib/reviews.ts";
 import { resolveModes } from "./lib/modes.ts";
 import { canonical, projectRepos } from "./lib/repos.ts";
 import { guardBaseline, guardScope, hooksPaths, isGuardBaseline, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./lib/scope.ts";
@@ -53,6 +57,8 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 	// Any record left in the environment counts as a parent's: a subagent, wherever it starts, loosens only with its
 	// parent's trust. A later session of this process reads its own record that way too, which fails closed.
 	let parentTrusted = true;
+	/** The user was told this session that a push under `checks: "ci"` has no fast checks to run. */
+	let fastNoted = false;
 	const take = (ctx: ExtensionContext): BaselineRecord => {
 		if (!record) {
 			const parent = inherited();
@@ -68,6 +74,7 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 	};
 	pi.on("session_start", async (_event, ctx) => {
 		take(ctx);
+		fastNoted = false;
 		return undefined;
 	});
 	pi.on("input", async () => {
@@ -139,8 +146,21 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 		if (decision.action !== "block") decision = join(decision, checkWaiverLaunch(subject));
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const gate = { missing: "confirm" as const, waiver: 'by confirming, for one commit with /waive-review (its landing then asks), or with "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifyState.verifiedAt?.(ctx, where, sha) ?? "the checks pass on it: run the run_verification tool" };
+			const gate = { missing: "confirm" as const, waiver: 'by confirming, for one commit with /waive-review (its landing then asks), or with "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifyState.verifiedAt?.(ctx, where, sha) ?? "the checks pass on it: run the run_verification tool", prWithoutYes: config.review === "server" || config.checks === "ci" };
 			decision = join(decision, checkReview(subject, ctx.cwd, project, gate, options.reviewsRoot));
+		}
+		if (decision.action !== "block" && config.checks === "ci") {
+			const { commands } = resolveVerifyCommands(project);
+			const { fast } = resolveFastCommands(project, commands);
+			const verifyLine = `the run_verification tool${fast.length < commands.length ? ` with only: ${JSON.stringify(fast)}` : ""}`;
+			const fastAt = (where: string, sha: string) => verifyState.fastAt?.(ctx, where, sha) ?? "the fast checks pass on it";
+			const gate = checkFastLanding(subject, ctx.cwd, project, { fastAt, verifyLine, powershell });
+			// pi asks where Claude Code refuses, as the review gate does: the user may send it as it is.
+			if (gate) decision = join(decision, { action: "confirm", reason: gate.reason });
+			else if (commands.length === 0 && SENDS.test(subject) && !fastNoted) {
+				fastNoted = true;
+				if (ctx.hasUI) ctx.ui.notify("Guard: checks: ci, but no verification commands are configured here, so a push is checked by nothing locally; CI decides.", "warning");
+			}
 		}
 		return decision;
 	}
@@ -151,8 +171,12 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 	 */
 	function reviewDispatch(ctx: ExtensionContext, input: Record<string, unknown>): GuardDecision {
 		const rec = record ?? take(ctx);
-		if (loadConfig(ctx, rec.cwd, rec.cwd, ctx.isProjectTrusted() && parentTrusted).reviewGate === false) return { action: "allow" };
-		const { commands } = resolveVerifyCommands(ctx.cwd, { detect: false });
+		const config = loadConfig(ctx, rec.cwd, rec.cwd, ctx.isProjectTrusted() && parentTrusted);
+		if (config.reviewGate === false) return { action: "allow" };
+		const configured = resolveVerifyCommands(ctx.cwd, { detect: false }).commands;
+		// Under checks: ci the review waits only for the fast checks; CI runs the rest on the PR.
+		const ci = config.checks === "ci";
+		const commands = ci ? resolveFastCommands(ctx.cwd, configured).fast : configured;
 		if (verifyState.unverified && commands.length > 0) verifyState.creditByContent?.(ctx);
 		const unverified = verifyState.unverified && commands.length > 0;
 		// The branch under review is the checkout each reviewer runs in (its step's `cwd`, else the call's); from a folder of
@@ -166,8 +190,9 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 		const dirs = [...new Set(reviewerCwds(input).flatMap((cwd) => dirsOf(cwd === undefined ? ctx.cwd : resolve(ctx.cwd, cwd))))];
 		// Outside a folder of repositories each checkout keeps its own records (its git common dir).
 		const rounds = Math.max(0, ...dirs.map((dir) => branchRounds(dir, kind === "workspace" ? ctx.cwd : dir, options.reviewsRoot)));
-		const how = `the run_verification tool (or: ${commands.map((c) => `\`${c}\``).join(", ")})`;
-		return checkReviewDispatch({ unverified, owed: commands, verifyLine: how, rounds }) ?? { action: "allow" };
+		const owed = ci ? (verifyState.owed?.(commands) ?? commands) : commands;
+		const how = `the run_verification tool${ci && owed.length < configured.length ? ` with only: ${JSON.stringify(owed)}` : ""} (or: ${owed.map((c) => `\`${c}\``).join(", ")})`;
+		return checkReviewDispatch({ unverified, owed, verifyLine: how, rounds }) ?? { action: "allow" };
 	}
 
 	pi.registerCommand("waive-review", {
@@ -297,6 +322,9 @@ function notifyMissed(ctx: ExtensionContext, missed: string | undefined, still: 
 	const held = `the Inconclusive meant to hold the commit back could not be recorded everywhere either (${still}): a Yes recorded there earlier or in parallel still counts. Review again once it can be recorded.`;
 	ctx.ui.notify(`Review gate: ${verdict === "" ? held.charAt(0).toUpperCase() + held.slice(1) : `${verdict}, and ${held}`}`, "warning");
 }
+
+/** A command that may push or open a PR/MR (for the one-time note under `checks: "ci"` without commands). */
+const SENDS = /\b(git\s+(\S+\s+)*push|gh\s+pr\s+create|glab\s+mr\s+create)\b/;
 
 /** Combine two guard decisions: a block wins; two confirmations become one that names both reasons. */
 function join(current: GuardDecision, next: GuardDecision | undefined): GuardDecision {

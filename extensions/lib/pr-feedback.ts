@@ -404,6 +404,8 @@ export interface FeedbackCheck {
 	notReady: string[];
 	/** "PR #<n> partly checked: …" per PR with nothing open whose feedback wasn't all read. */
 	partial: string[];
+	/** Every open PR read, with the folder it was read from and its head (the gate modes' watch requirement). */
+	prs?: Array<{ dir: string; pr: number; head: string | null }>;
 	/** "PR feedback not checked: <reason>" per branch whose facts couldn't be collected. */
 	errors: string[];
 }
@@ -425,6 +427,7 @@ export function checkFeedback(
 	const notReady: string[] = [];
 	const partial: string[] = [];
 	const errors: string[] = [];
+	const prs: Array<{ dir: string; pr: number; head: string | null }> = [];
 	const seen = new Set<string>();
 	const urls = new Set<string>();
 	for (const t of touched) {
@@ -445,6 +448,7 @@ export function checkFeedback(
 		}
 		if (urls.has(`${s.url}`)) continue;
 		urls.add(`${s.url}`);
+		if (s.pr !== null) prs.push({ dir: t.dir, pr: s.pr, head: s.head });
 		if (s.open.length === 0) {
 			if (s.problems.length > 0) partial.push(`PR #${s.pr} partly checked: ${s.problems.join("; ")}.`);
 			continue;
@@ -454,8 +458,8 @@ export function checkFeedback(
 		notReady.push(`PR #${s.pr} is not ready: ${items}.`);
 		reasons.push(feedbackReason(s, opts.recheck({ dir: t.dir, branch })));
 	}
-	if (ids.length === 0) return { notReady, partial, errors };
-	return { reason: reasons.join("\n\n"), hash: createHash("sha256").update(ids.sort().join("\n")).digest("hex"), notReady, partial, errors };
+	if (ids.length === 0) return { notReady, partial, errors, prs };
+	return { reason: reasons.join("\n\n"), hash: createHash("sha256").update(ids.sort().join("\n")).digest("hex"), notReady, partial, errors, prs };
 }
 
 /** The folder's current branch, or "" when it has none (not a repository, a detached HEAD) or git ran out of time. */

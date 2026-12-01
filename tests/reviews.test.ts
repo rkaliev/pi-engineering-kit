@@ -1964,7 +1964,7 @@ test("checkFastLanding: a push or a new PR needs the fast checks on the commit i
 	const r = repo();
 	r.git("branch", "other", r.base);
 	const seen: string[] = [];
-	const missing = { fastAt: (_where: string, sha: string) => (seen.push(sha), "the fast checks pass on it"), verifyLine: "node kit/verify.ts --only 'npm run lint'" };
+	const missing = { fastAt: (_where: string, sha: string) => (seen.push(sha), "the fast checks pass on it"), verifyLine: "`node kit/verify.ts --only 'npm run lint'` as a command of its own" };
 	const cases: Array<[string, string]> = [
 		["git push -u origin feat/a", r.head],
 		["gh pr create --fill", r.head],
@@ -1985,4 +1985,6 @@ test("checkFastLanding: a push or a new PR needs the fast checks on the commit i
 	assert.equal(checkFastLanding("git push --delete origin x", r.dir, r.dir, missing), undefined, "deleting a branch sends no commit");
 	assert.equal(checkFastLanding("gh pr merge 7", r.dir, r.dir, missing), undefined, "a merge is the review gate's");
 	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, r.dir, { fastAt: () => ({ cannot: "no verification commands" }), verifyLine: "x" }), undefined, "nothing that could run");
+	const phrase = checkFastLanding("git push -u origin feat/a", r.dir, r.dir, { ...missing, verifyLine: 'the run_verification tool with only: ["npm run lint"]' });
+	assert.match(phrase!.reason!, /: run the run_verification tool with only: \["npm run lint"\], then push again/, "verifyLine is a phrase, as checkReviewDispatch's is");
 });
