@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { slowGit } from "./slow-git.ts";
-import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
+import { branchRounds, checkFastLanding, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
 import { blankQuoted, quotedComments, segmentFolders, stripRedirects } from "../extensions/lib/shell.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -1946,4 +1946,43 @@ test("checkWaiverLaunch refuses starting claude or pi with waive-review, and not
 		'node --test --test-name-pattern "starting pi or Claude Code with waive-review" tests/extensions.test.ts',
 		"claude --version",
 	]) assert.equal(checkWaiverLaunch(command), undefined, command);
+});
+
+test("prWithoutYes: a PR and a push to a PR branch need no Yes; landing on the base still does", () => {
+	const r = repo();
+	const options = { ...OPTIONS, prWithoutYes: true };
+	assert.equal(r.check("gh pr create --fill", options), undefined);
+	notePr(r.dir, "t1", "gh pr create --fill", r.dir, r.root);
+	settlePr(r.dir, "t1", true, r.root);
+	assert.equal(r.check("git push origin feat/a", options), undefined, "the PR's own branch");
+	assert.equal(action(r.check("git push origin feat/a", OPTIONS)), "block", "without the mode the PR branch is a landing");
+	assert.equal(action(r.check("git push origin feat/a:main", options)), "block");
+	assert.equal(action(r.check("gh pr merge 7", options)), "confirm", "a PR merge keeps asking");
+});
+
+test("checkFastLanding: a push or a new PR needs the fast checks on the commit it sends", () => {
+	const r = repo();
+	r.git("branch", "other", r.base);
+	const seen: string[] = [];
+	const missing = { fastAt: (_where: string, sha: string) => (seen.push(sha), "the fast checks pass on it"), verifyLine: "node kit/verify.ts --only 'npm run lint'" };
+	const cases: Array<[string, string]> = [
+		["git push -u origin feat/a", r.head],
+		["gh pr create --fill", r.head],
+		["git push origin other", r.base],
+		[`git push origin ${r.base}:refs/heads/x`, r.base],
+		["gh pr create --head other --fill", r.base],
+	];
+	for (const [command, sent] of cases) {
+		seen.length = 0;
+		const d = checkFastLanding(command, r.dir, r.dir, missing);
+		assert.equal(d?.action, "block", command);
+		assert.match(d!.reason!, /node kit\/verify\.ts --only 'npm run lint'/);
+		assert.deepEqual(seen, [sent], `${command} checks the commit it sends`);
+	}
+	const ok = { fastAt: () => true as const, verifyLine: "x" };
+	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, r.dir, ok), undefined);
+	assert.equal(checkFastLanding("git status && npm test", r.dir, r.dir, missing), undefined, "no push, no PR");
+	assert.equal(checkFastLanding("git push --delete origin x", r.dir, r.dir, missing), undefined, "deleting a branch sends no commit");
+	assert.equal(checkFastLanding("gh pr merge 7", r.dir, r.dir, missing), undefined, "a merge is the review gate's");
+	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, r.dir, { fastAt: () => ({ cannot: "no verification commands" }), verifyLine: "x" }), undefined, "nothing that could run");
 });

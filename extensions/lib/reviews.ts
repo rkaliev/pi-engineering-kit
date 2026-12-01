@@ -62,7 +62,8 @@ export interface ReviewGateOptions {
 	/** In a workspace: the repository folder holding a folder, so a checkout nested in another repository is told apart. */
 	repoOf?: (dir: string) => string | undefined;
 	/** Whether the session's checks passed on content equal to `sha` (a clean tree there): a Yes carries over only then. */
-	verifiedAt?: VerifiedAt;
+	verifiedAt?: VerifiedAt;	/** A new PR and a push to a PR branch need no Yes (`review: "server"`, or `checks: "ci"` where CI runs on the PR). */
+	prWithoutYes?: boolean;
 }
 
 /**
@@ -566,6 +567,50 @@ function launchesWaiver(text: string, depth: number): boolean {
 	return false;
 }
 
+/**
+ * Under `checks: "ci"`: a push or a new PR/MR is refused unless the fast checks passed on the commit it sends (`fastAt`).
+ */
+export function checkFastLanding(command: string, cwd: string, projectDir: string, options: { fastAt: VerifiedAt; verifyLine: string; powershell?: boolean }): GuardDecision | undefined {
+	return judgeReadings(command, (text) => fastGate(text, cwd, options));
+}
+
+function fastGate(command: string, cwd: string, options: { fastAt: VerifiedAt; verifyLine: string }): GuardDecision | undefined {
+	const shell = new Subshells(cwd, command);
+	for (const { raw, alone, before } of segmentsOf(tokenize(stripRedirects(command)))) {
+		shell.enter(raw, before);
+		const tokens = raw.map((t) => t.replace(/^\(+|\)+$/g, "")).filter(Boolean);
+		const found = allLandings(tokens);
+		if (found.every((l) => l.kind === "commit")) {
+			shell.move(raw, alone, before);
+			continue;
+		}
+		const dir = shell.dir;
+		for (const l of found) {
+			// A merge is the review gate's; a push that deletes a branch sends no commit.
+			if (l.kind === "commit" || l.kind === "merge" || (l.kind === "pr" && l.merge)) continue;
+			if (l.kind === "push" && tokens.some((t) => t === "--delete" || t === "-d")) continue;
+			const where = dir === undefined ? undefined : "dir" in l && l.dir ? follow(dir, l.dir) : dir;
+			if (where === undefined) return { action: "block", reason: "Fast checks: can't tell which checkout this command pushes from. Run it from the checkout itself." };
+			for (const source of sentRefs(l)) {
+				const sha = git(where, ["rev-parse", "--verify", "--quiet", `${source}^{commit}`]);
+				// A ref git can't resolve fails the push itself.
+				if (!sha) continue;
+				const verified = options.fastAt(where, sha);
+				if (verified === true || typeof verified === "object") continue;
+				return { action: "block", reason: `Fast checks: ${short(sha)} goes to the remote once ${verified}: run \`${options.verifyLine}\` as a command of its own, then push again. CI runs the rest.` };
+			}
+		}
+	}
+	return undefined;
+}
+
+/** The refs whose commits a push or a new PR sends: each refspec's source (HEAD without one), or the PR's head branch. */
+function sentRefs(l: Exclude<Landing, { kind: "commit" } | { kind: "merge" }>): string[] {
+	if (l.kind === "pr") return [l.target ?? "HEAD"];
+	if (l.all || l.refspecs.length === 0) return ["HEAD"];
+	return l.refspecs.map((r) => r.replace(/^\+/, "").split(":")[0]!).filter((r) => r !== "");
+}
+
 /** What `checkReviewDispatch` weighs before a kit reviewer runs. */
 export interface DispatchState {
 	/** Edits since the last passing run of the checks. */
@@ -688,6 +733,8 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 				unsafeBefore = true;
 				continue;
 			}
+			// A new PR lands nothing by itself; with prWithoutYes it needs no Yes (CI and a server review run on it).
+			if (l.kind === "pr" && !l.merge && options.prWithoutYes) continue;
 			// After a switch or commit in the same command, a merge may land on the base: its target is unknown.
 			if (l.kind === "merge" && unsafeBefore) {
 				return decision(options.missing, "this command moves HEAD before it merges, so the guard can't see where the merge lands. Run the merge as its own command.", options);
@@ -721,7 +768,8 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 			if (!base) continue;
 			const land = l.kind === "push" ? withDestination(l, where) : l;
 			const remote = land.kind === "push" && land.remote ? land.remote : "origin";
-			const refs = targets(land, where, base, land.kind === "push" ? prBranches(projectDir, where, remote, anchorRef(where, remote, base), root) : []);
+			// With prWithoutYes a PR branch isn't a landing: only the base is.
+			const refs = targets(land, where, base, land.kind === "push" && !options.prWithoutYes ? prBranches(projectDir, where, remote, anchorRef(where, remote, base), root) : []);
 			if (refs.length === 0) continue;
 			if (unsafeBefore) {
 				return decision(options.missing, "this command runs a step before it lands that may commit or move a ref (only read-only steps and the project's verification commands may come first), so the guard can't see what it lands. Run the landing as its own command.", options);
