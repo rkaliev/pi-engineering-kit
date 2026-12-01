@@ -151,8 +151,8 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 **Files:** Modify `scripts/pr-watch.ts` (both): read the modes from the edition's guard file (`.claude/guard.json` / `.pi/guard.json`, via `resolveModes`), `yesOnHead` from the review records (`readReviews`, a record for the head with verdict `Yes`), write a record at start (`pid`, no event) and at exit (`event`) · pi `extensions/pr-watch.ts` unchanged except passing nothing new · Test `tests/pr-watch.test.ts` (the script e2e with a fake `gh`)
 **Interfaces:** Consumes Task 3
 
-- [ ] Write failing e2e: a fake `gh` returning settled checks and no review, a guard.json with `review: server`, a short timeout → the script prints `blocked` with `no-review` and leaves a record with that event for the head; with a review on the head → `ready`
-- [ ] Run → FAIL; implement; run → PASS, full suites; commit `feat(pr-watch): read the gate modes in the watcher script`
+- [x] Write failing e2e: a fake `gh` returning settled checks and no review, a guard.json with `review: server`, a short timeout → the script prints `blocked` with `no-review` and leaves a record with that event for the head; with a review on the head → `ready`
+- [x] Run → FAIL; implement; run → PASS, full suites; commit `feat(pr-watch): read the gate modes in the watcher script`
 
 ### Task 5: review gate per mode and the fast push gate (shared)
 
@@ -214,3 +214,6 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 - Ruling: `PrState.author`, `reviews` and `checkRuns` are optional fields, filled by `collectPrState`, so the many existing state fixtures stay as they are — cost if wrong: none; absent means no review and no check.
 - Note: the watcher tests are byte-identical across editions except the import path, so they were ported by that one substitution (checked against the previous versions).
 - Task 3: complete (pi 320f2ae..6a746c3; pr-watch + pr-feedback tests 66/66 in both; verify --only typecheck and test of both editions → PASS)
+- Ruling: the watcher script reads the modes from the guard.json of the folder of repositories it sits in when that folder has one, else from the repository (`projectModes`) — it knows only `--repo`, and modes are the session folder's — cost if wrong: a workspace whose session folder has no guard.json while the repository has one uses the repository's.
+- Ruling: `watch()` asks `yesFor(head)` on each poll instead of taking one `yesOnHead`, since the head can move during a watch; a waiver (`Waived`) on the head settles the local review too.
+- Task 4: complete (pi 7168356..aed3506; pr-watch tests 68/68 Claude, 73 with the tool tests in pi; verify --only typecheck and test of both editions → PASS)
