@@ -187,13 +187,13 @@ pi install <kit>      # for all your projects (~/.pi/agent/settings.json)
 
 For yourself, for all projects:
 ```bash
-pi install git:github.com/rkaliev/pi-engineering-kit@v0.44.0
+pi install git:github.com/rkaliev/pi-engineering-kit@v0.45.0
 ```
 
 For a team, one line in the project:
 ```bash
 cd ~/projects/my-app
-pi install -l git:github.com/rkaliev/pi-engineering-kit@v0.44.0
+pi install -l git:github.com/rkaliev/pi-engineering-kit@v0.45.0
 git add .pi/settings.json && git commit -m "chore: enable pi-engineering-kit"
 ```
 
@@ -218,6 +218,7 @@ The command shows what it will create, asks about each file and **never overwrit
 
 - If the project has no `AGENTS.md`, the command offers to run `/onboard`: the agent studies the repository, runs the commands and proposes an AGENTS.md.
 - The command also reports CI that doesn't run every verification command or lacks the `working-docs` job (the ci-quality-gates skill adds both). A Turbo verify command counts as covered by a CI `turbo run` that includes its tasks (any order, `--affected` and other harmless flags; `--filter` and `--dry-run` don't cover).
+- If the project's CI runs on pull requests (a GitHub workflow on `pull_request`, a GitLab pipeline on merge requests), the plan also proposes `"checks": "ci"` in guard.json and a `fast` list in verify.json (its linters and type checkers); for files that exist it names the keys to add. Then the agent runs only the fast checks before a push and opens the PR without a local review first; CI runs everything, and the agent follows the PR with `watch_pr` until CI (and the review) report. Leave the key out to keep the strict local mode. If a reviewer on the server (a required review, a review bot) reviews every PR, add `"review": "server"` yourself (and `"reviewCheck": "<check name>"` when a check reports it). The modes count only in a trusted project. Details: README, **gate modes**.
 - `/kit-init --yes` creates everything missing without questions. This is handy for scripts.
 - `/kit-init --test-hygiene` also copies the stack-independent test-hygiene check for CI into `.ci/test-hygiene.mts` (the ci-quality-gates skill adds its job), or replaces an older copy. Without the flag it is only offered. Flags combine (`/kit-init --yes --test-hygiene`), and the command completes each of them.
 
@@ -272,6 +273,8 @@ On your own project the sequence is the same: `/kit-init` → `/onboard` (if the
 - **Guard asks before a review: "two review rounds without a Yes".** The branch has had two rounds since its last `Yes`. Choose: ship as is or fix the findings without another round (then type `/waive-review`), or allow another round. A review on unchecked edits is blocked outright: run the checks first.
 - **"PR feedback gate: …" comes back after a push, or a notice says "PR feedback not checked".** The PR has review items with no reply from your `gh` login. The agent fixes or answers each one (receiving-code-review); `node <kit>/scripts/pr-state.ts` lists them. "Not checked" means `gh` is missing, not logged in (`gh auth login`) or GitHub didn't answer in time; the PR isn't ready until it's checked. Bots or authors you don't want answered go in `prFeedback.ignore` in `.pi/guard.json`; `"prFeedback": {"enabled": false}` turns the gate off (trusted projects).
 - **How do I have the agent follow a PR until it's ready?** Ask it ("follow the PR", "watch CI"). It calls `watch_pr` and is woken only when a check fails, review feedback arrives, the PR conflicts, or it is ready, merged or closed; then it fixes, answers or tells you. Merging stays yours.
+- **The guard asks before a push: "Fast checks: … goes to the remote once the fast checks pass on it".** The project uses `"checks": "ci"`, and the fast checks haven't passed on the commit being pushed. The agent runs `run_verification` with the `only` commands the reason names, then pushes again; CI runs the rest.
+- **A follow-up says "PR watch: …".** Under `"checks": "ci"` or `"review": "server"`, a PR the prompt pushed to must be followed until CI (and the review) report. The agent calls `watch_pr` and ends its turn.
 - **The verify gate says there are no verification commands.** It found none in `.pi/verify.json`, AGENTS.md or the project's manifests, so it can't check edits and sends no follow-up. Run `/kit-init`, or fill in `.pi/verify.json` or the `## Commands` section in AGENTS.md.
 - **How to see what is loaded.** `pi list` shows the packages, `pi config` turns individual package resources on and off.
 
