@@ -176,7 +176,7 @@ function rollup(contexts: Array<Record<string, unknown>>): string {
 }
 
 /** One gh reply that serves both the branch lookup and the PR's own query. */
-function pull(parts: { head?: string; state?: string; mergeable?: string; contexts?: Array<Record<string, unknown>>; thread?: boolean } = {}): Reply {
+function pull(parts: { head?: string; state?: string; mergeable?: string; contexts?: Array<Record<string, unknown>>; thread?: boolean; reviewedBy?: string } = {}): Reply {
 	const contexts = parts.contexts ?? [{ __typename: "CheckRun", name: "test", conclusion: "SUCCESS" }];
 	const node = {
 		number: 48,
@@ -189,7 +189,10 @@ function pull(parts: { head?: string; state?: string; mergeable?: string; contex
 		reviewThreads: parts.thread
 			? { totalCount: 1, nodes: [{ id: "T1", isResolved: false, path: "a.ts", line: 3, comments: { totalCount: 1, nodes: [{ id: "C1", author: { login: "bob", __typename: "User" }, body: "Rename this.", url: "https://x/C1", createdAt: "2026-11-18T10:00:00Z" }] } }] }
 			: { totalCount: 0, nodes: [] },
-		reviews: { totalCount: 0, nodes: [] },
+		author: { login: "me" },
+		reviews: parts.reviewedBy
+			? { totalCount: 1, nodes: [{ id: "R1", state: "COMMENTED", body: "", url: "https://x/R1", submittedAt: "2026-12-01T10:00:00Z", author: { login: parts.reviewedBy, __typename: "User" }, commit: { oid: parts.head ?? "aaa111" } }] }
+			: { totalCount: 0, nodes: [] },
 		latestOpinionatedReviews: { totalCount: 0, nodes: [] },
 		comments: { totalCount: 0, nodes: [] },
 	};
@@ -352,5 +355,45 @@ test("watch records: written, read back, and settled only for the head they name
 	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 1, at: 1, event: "ready" }, "abc123", alive), false, "an older head");
 	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1, event: "feedback" }, "abc123", alive), false, "not a final event");
 	assert.equal(watchSettled(undefined, "abc123", alive), false);
+});
+
+test("watch: yesFor is asked for each head, and onRecord hears the head being watched", async () => {
+	const asked: Array<string | null> = [];
+	const heads: string[] = [];
+	const fake = fakeGhSequence([pull({ head: "aaa111" }), pull({ head: "aaa111" }), pull({ head: "bbb222" })]);
+	let clock = 0;
+	const event = await watch({
+		dir: fake.dir, branch: "feat/x", timeoutMs: 3_600_000, intervalMs: 30_000, quietMs: 0, gh: fake.gh, config: {},
+		modes: { checks: "ci", review: "local" },
+		yesFor: (head) => (asked.push(head), head === "bbb222"),
+		onRecord: (rec) => heads.push(rec.head),
+		now: () => clock,
+		sleep: async (ms) => { clock += ms; },
+	});
+	assert.equal(event.event, "review-due", "aaa111 has no Yes");
+	assert.deepEqual(asked, ["aaa111"]);
+	assert.deepEqual(heads, ["aaa111"]);
+});
+
+test("pr-watch script: reads the gate modes, prints no-review at its timeout, and leaves a record for the head", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-script-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "feat/x"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	mkdirSync(join(repo, ".claude"));
+	writeFileSync(join(repo, ".claude", "guard.json"), JSON.stringify({ review: "server" }));
+	const tmp = mkdtempSync(join(tmpdir(), "watch-tmp-"));
+	made.push(tmp);
+	const script = resolve(import.meta.dirname, "..", "scripts", "pr-watch.ts");
+	const runScript = (reply: Reply) => {
+		const fake = fakeGhSequence([reply]);
+		const r = spawnSync(process.execPath, [script, "--repo", repo, "--pr", "48", "--timeout", "0.3", "--interval", "0.05", "--quiet", "0.001"], { encoding: "utf8", env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, TMPDIR: tmp } });
+		return JSON.parse(r.stdout) as { event: string; reason: string; head: string };
+	};
+	const waiting = runScript(pull({ head: "aaa111" }));
+	assert.deepEqual([waiting.event, waiting.reason], ["blocked", "no-review"]);
+	const record = readWatchRecord(repo, 48, join(tmp, "eng-kit", "pr-watch"));
+	assert.equal(record?.head, "aaa111");
+	assert.equal(record?.event, "blocked");
+	assert.equal(runScript(pull({ head: "aaa111", reviewedBy: "bob" })).event, "ready");
 });
 

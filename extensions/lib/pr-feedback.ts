@@ -6,7 +6,8 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { resolveModes, type Modes } from "./modes.ts";
 
 export type ItemKind = "thread" | "review" | "comment" | "changes-requested";
 
@@ -44,6 +45,26 @@ interface Comment {
  * `prFeedback` of the repository holding `dir`, from its `.claude/guard.json`, else `.pi/guard.json`; `{}` when
  * neither exists or the file can't be read.
  */
+/**
+ * The gate modes for a repository's watcher: the guard config of the folder of repositories it sits in, if that folder
+ * has one (modes are the session folder's), else the repository's own (`.claude/guard.json`, else `.pi/guard.json`).
+ */
+export function projectModes(dir: string): Modes {
+	const top = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+	const root = top.status === 0 ? top.stdout.trim() : dir;
+	const parent = dirname(root);
+	const parentIsRepo = spawnSync("git", ["-C", parent, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).status === 0;
+	const files = (folder: string) => [join(folder, ".claude", "guard.json"), join(folder, ".pi", "guard.json")].filter((f) => existsSync(f));
+	const file = (!parentIsRepo && parent !== root ? files(parent)[0] : undefined) ?? files(root)[0];
+	if (file === undefined) return resolveModes({});
+	try {
+		const config = JSON.parse(readFileSync(file, "utf8")) as unknown;
+		return resolveModes(config && typeof config === "object" ? (config as Record<string, unknown>) : {});
+	} catch {
+		return resolveModes({});
+	}
+}
+
 export function projectFeedbackConfig(dir: string): FeedbackConfig {
 	const top = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
 	const root = top.status === 0 ? top.stdout.trim() : dir;

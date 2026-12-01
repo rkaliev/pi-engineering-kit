@@ -196,6 +196,10 @@ export async function watch(opts: {
 	gh?: string;
 	config?: FeedbackConfig;
 	modes?: WatchModes;
+	/** Whether the kit reviewer said Yes on a head (`checks: "ci"` with `review: "local"` asks it for each head). */
+	yesFor?: (head: string | null) => boolean;
+	/** Hears the head being watched, once per head, for the watch record. */
+	onRecord?: (rec: WatchRecord) => void;
 	now?: () => number;
 	sleep?: (ms: number) => Promise<void>;
 }): Promise<WatchEvent> {
@@ -226,8 +230,11 @@ export async function watch(opts: {
 			if (state.head !== head) {
 				head = state.head;
 				headSeenAt = now();
+				if (head !== null && opts.onRecord) opts.onRecord({ pr: state.pr ?? number ?? 0, head, pid: process.pid, at: now() });
 			}
-			const found = decide(state, { acked, headSeenAt, now: now(), quietMs: opts.quietMs, modes: opts.modes });
+			const asksYes = opts.modes?.checks === "ci" && opts.modes.review === "local" && opts.yesFor !== undefined;
+			const modes = asksYes ? { ...opts.modes!, yesOnHead: opts.yesFor!(state.head) } : opts.modes;
+			const found = decide(state, { acked, headSeenAt, now: now(), quietMs: opts.quietMs, modes });
 			if (found) return found;
 		}
 		const left = opts.timeoutMs - (now() - started);
