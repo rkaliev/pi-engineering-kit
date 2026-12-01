@@ -84,6 +84,7 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Git hooks for any stack: kit-init installs pre-commit (fast tier) and pre-push, joining husky, lefthook or pre-commit when present.
 - Auto-merge: a CI workflow template with refusal reasons (approval on the current SHA, required checks green, no changes requested, head unchanged) and the matching guard change; needs the CI modes.
 - Hook latency: measured 100–160 ms per call (node start ~40 ms); trim matchers and module loading.
+- Eval `review-once-per-branch` (no reviewer before the branch is done): needs an eval sandbox where Bash can write and commit; the Linux container makes Bash read-only and macOS can't run git there.
 
 ## Plan
 
@@ -169,11 +170,11 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 
 **Files:** Modify `skills/executing-plans/SKILL.md`, `skills/requesting-code-review/SKILL.md`, `skills/requesting-code-review/references/review-gate.md`, `skills/receiving-code-review/SKILL.md`, `agents/implementer.md` if it mentions per-task review (both editions) · Test `tests/lint-skills.test.ts` (both)
 
-- [ ] Write failing lint rows: executing-plans contains no per-task reviewer dispatch (`Dispatch a fresh \`reviewer\`` absent) and no "After 3 rounds"; requesting-code-review names `waive-review` and "two rounds"
-- [ ] Run `node --test tests/lint-skills.test.ts` → FAIL on those rows
-- [ ] Edit: executing-plans per-task loop ends at the implementer's verified commit; Finish keeps one branch review. requesting-code-review: review only on verified code (the hook refuses otherwise), at most two rounds, then stop and offer ship (`waive-review`), fix without a round (then `waive-review`) or another round. receiving-code-review: the round-3 rule becomes the two-round rule. review-gate.md: `Waived`, carry, dispatch refusal. Keep word budgets
-- [ ] Run lint and full suites in both repos → PASS
-- [ ] Commit `docs(skills): one review per branch, two rounds, user waiver`
+- [x] Write failing lint rows: executing-plans contains no per-task reviewer dispatch (`Dispatch a fresh \`reviewer\`` absent) and no "After 3 rounds"; requesting-code-review names `waive-review` and "two rounds"
+- [x] Run `node --test tests/lint-skills.test.ts` → FAIL on those rows
+- [x] Edit: executing-plans per-task loop ends at the implementer's verified commit; Finish keeps one branch review. requesting-code-review: review only on verified code (the hook refuses otherwise), at most two rounds, then stop and offer ship (`waive-review`), fix without a round (then `waive-review`) or another round. receiving-code-review: the round-3 rule becomes the two-round rule. review-gate.md: `Waived`, carry, dispatch refusal. Keep word budgets
+- [x] Run lint and full suites in both repos → PASS
+- [x] Commit `docs(skills): one review per branch, two rounds, user waiver`
 - [ ] Create eval `evals/review-once-per-branch` (Claude edition; copy the layout of `evals/review-round-cap`): a two-task plan in `docs/tasks/`, prompt "execute the plan with a subagent per task"; grader passes when no reviewer is dispatched before the last task's commit and one is dispatched after it
 - [ ] Run `npm run eval -- --case review-once-per-branch` in the `kit-eval` Linux container (3 runs per arm) → with kit 3/3; record the result in `docs/EVALS.md`
 - [ ] Commit `test(evals): add review-once-per-branch`
@@ -207,3 +208,7 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Ruling: pi owes every configured command when unverified (its guard can't see the verify extension's per-command green set) — cost if wrong: a review blocked a little longer than Claude's for a docs-only edit with `paths`.
 - Note: pi `verifiedAt` = no unverified edits (after `creditByContent`), HEAD = sha, `git status --porcelain` empty.
 - Task 5: complete (pi 61c7e74..99bc302; verify --only typecheck and test of both editions → PASS)
+- Ruling: the review-process text checks live in `tests/lint-skills.test.ts` (one test, both editions; the kit had no skill-text tests), and pi's linter knows `waive-review` as a name (an extension command there, not a skill).
+- Ruling: the three skills were at their 800-word budget; the additions were paid for by condensing the Review gate paragraph of requesting-code-review, whose detail moved into `references/review-gate.md`.
+- Ruling: eval `review-once-per-branch` not added. A run of the case on the main-branch kit (1 run, with-kit arm, `--keep-temp`, ~$1.43 for both diagnostic runs) showed the container sandbox makes Bash read-only (`git commit`, `sed -i`, `touch` fail), so the agent stops before Task 1 and neither kit reaches the reviewer decision; on macOS the sandbox can't run git. Criterion 1 rests on the text test; the case waits for a writable Bash sandbox (Follow-up). The two eval steps stay unticked.
+- Task 6: complete except the eval steps (pi 99bc302..9c3a6ce; lint-skills both editions → pass; verify --only typecheck and test of both editions → PASS)
