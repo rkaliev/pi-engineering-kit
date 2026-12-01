@@ -24,7 +24,7 @@ A review in a fresh context catches what the author's context hides. The reviewe
    - fix Important before proceeding;
    - log Minor (after a `Yes`, in Follow-ups, not a new commit);
    - push back with evidence when the reviewer is wrong.
-   Re-review the fixes (scoped to the new range), at most two rounds: then the user ships as is or fixes without a round (by typing `waive-review`), or allows another round.
+   Re-review the fixes (scoped to the new range), at most two rounds: then the user ships as is or fixes without a round (by typing `/waive-review`), or allows another round.
 
 ## Review gate
 

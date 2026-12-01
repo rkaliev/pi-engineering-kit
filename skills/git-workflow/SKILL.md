@@ -27,14 +27,14 @@ Branch names follow the repo convention. Default: `<type>/<short-kebab-descripti
 - Respect hooks. **Never** use `--no-verify`, `-n`, or `commit --amend` on pushed commits. Never rewrite shared history: no `push --force`. On your own branch after the user agrees, use `--force-with-lease`.
 - Follow the project's rules on trailers (some forbid AI co-author lines) and on issue IDs in messages.
 - Follow the repo's commit linter (commitlint, a `commit-msg` hook): fix the message, don't bypass it. When one change becomes several commits, order them so each one is green: build and config, then code, then tests, then docs.
-- Resolve conflicts by rebasing onto the base branch, not by merging it into a PR branch, unless the repo prefers merging. A rebase, like any change, makes the last review stale: rebase before the final review, or review again after it. Rebasing your own pushed branch uses `--force-with-lease=<branch>:<sha before the rebase>`, after the user agrees.
+- Resolve conflicts by rebasing onto the base branch, not by merging it into a PR branch, unless the repo prefers merging. A conflicted rebase makes the last review stale; a clean one keeps the `Yes` once the checks pass: rebase before the final review. Rebasing your own pushed branch uses `--force-with-lease=<branch>:<sha before the rebase>`, after the user agrees.
 
 ## Finishing a branch
 
 1. Run verification-before-completion on the final state. Don't offer options while tests are red. The task file is already deleted (executing-plans, Finish); the guard refuses a PR or a merge into the base while it exists.
 2. Determine the base branch (`git merge-base HEAD main`, or ask).
 3. After a `Yes` on HEAD, do option 2 without asking, unless the user asked for another. The other options wait for the user's choice:
-   1. **Merge locally** into the base branch with `--ff-only` after the rebase, so the reviewed commit lands as it is (if the base moved, rebase and review again), re-run the tests on the merged result, delete the branch.
+   1. **Merge locally** into the base branch with `--ff-only` after the rebase, so the reviewed commit lands as it is (if the base moved, rebase first), re-run the tests on the merged result, delete the branch.
    2. **Push and open a PR** (the default). One concern per PR; if the diff is far over about 1000 meaningful lines, suggest splitting it.
       The PR body: one or two sentences on what changed and why; at most seven bullets for the decisions a reviewer needs; `Out of scope:` bullets for what was deliberately left out; how it was verified (the commands run, and how each new test was seen failing first, as test-standard defines it); risks and rollback; screenshots for UI; a link to the task file at the last commit that had it (`blob/<sha>/docs/tasks/…`), and the issue it closes (`Closes …`) last.
    3. **Keep the branch** as is for later.
