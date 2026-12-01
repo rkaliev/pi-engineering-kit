@@ -198,9 +198,9 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 
 **Files:** the docs in Post-implementation (both), versions, CHANGELOG · Test `tests/release.test.ts` via `node .github/release.ts check`
 
-- [ ] Bump to 0.45.0; run the release check → FAIL until CHANGELOG has `## 0.45.0`
-- [ ] Write CHANGELOG and every doc in Post-implementation; FRAMEWORK-SOURCES §11.59 (workspace, separate call, absolute path)
-- [ ] Run full verify (both), `npm run validate`, release check → PASS; commit `docs: describe the gate modes` and `chore(release): 0.45.0`
+- [x] Bump to 0.45.0; run the release check → FAIL until CHANGELOG has `## 0.45.0`
+- [x] Write CHANGELOG and every doc in Post-implementation; FRAMEWORK-SOURCES §11.59 (workspace, separate call, absolute path)
+- [x] Run full verify (both), `npm run validate`, release check → PASS; commit `docs: describe the gate modes` and `chore(release): 0.45.0`
 
 ## Progress
 
@@ -234,3 +234,6 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 - Ruling: under `review: server` alone (`checks: local`) the skills say the PR waits for the full checks, not the fast ones; only `checks: ci` narrows the local run.
 - Note: the lint rows were written after the skill edits in this task; RED was proven by stashing the edited skills and running the new rows against the previous texts (both editions: FAIL on `review: server`).
 - Task 9: complete (eng-kit 3b4b82b..ea31a02, pi d2ecc54..b349107; kit verify from the workspace root → PASS; plugin validate passed; word counts ≤ 800)
+- Ruling (made in the plan's Interfaces, recorded here): criterion 4's "a PR watcher for that PR is running" is read from the watch record (its pid alive, its head current) in both editions, not from Stop's `background_tasks` — a record names the PR and head, the task list only commands — cost if wrong: none known; a watcher killed without a final record has a dead pid and counts as not running.
+- Note: the watcher's "no state file" sentences in ARCHITECTURE (both languages, both editions) were stale with the watch record and now say acks need none; "not covered: waiting for approval" now excludes `review: server`.
+- Task 10: complete (eng-kit 18af57a..70b77f1, pi fa7aab1..5f0b1be; release check FAIL before the CHANGELOG entry, then "release metadata ok: 0.45.0" in both; npm run validate passed; kit verify from the workspace root → PASS; FRAMEWORK-SOURCES §11.59 written in the workspace)
