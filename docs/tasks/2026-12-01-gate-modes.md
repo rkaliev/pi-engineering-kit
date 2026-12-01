@@ -2,7 +2,7 @@
 
 Status: design approved (2026-12-01)
 <!-- draft → design approved (YYYY-MM-DD) → plan approved (YYYY-MM-DD) → in progress. Lives only on its work branch at docs/tasks/YYYY-MM-DD-<slug>.md: when the work is finished, what lasts moves to docs/ and this file is deleted. -->
-Base: 7e01724
+Base: 98dec66
 Links: workspace study of fortune-os gates (2026-11-30); 0.44.0 task (lighter local review, released); FRAMEWORK-SOURCES §11.58
 
 <!-- One file per piece of work, standing in for a tracker issue: the sections before Plan are its description. Each section answers one question and never repeats another. Keep every heading; write "None" instead of deleting a section. -->
@@ -99,7 +99,108 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 
 ## Plan
 
-None yet
+> Execute with the executing-plans skill. Only this section uses `- [ ]` checkboxes.
+
+**Goal:** `checks: ci` and `review: server` modes in both editions: a `fast` tier before a push, no verify at Stop, a mandatory PR watch, PRs without a local Yes, and a watcher that waits for the server review.
+**Architecture:** the mode rules live in shared, byte-identical libs (new `modes.ts`; `reviews.ts`, `pr-watch.ts`, `pr-feedback.ts`, `ci.ts`, `worktree.ts` as today) as pure decisions; each edition wires them (Claude `lib/hooks.ts` + `scripts/pr-watch.ts` + `lib/init.ts`; pi `extensions/guard.ts`, `extensions/verify.ts`, `extensions/pr-watch.ts`, `extensions/lib/init.ts`). The mandatory watch reads a record the watcher script writes per PR.
+**Stack / constraints:** Node ≥ 22.18 running `.ts`, `node:test`, no new dependencies; shared libs stay byte-identical (`cmp`); files in English; no Co-Authored-By trailers; both editions to 0.45.0; modes are read from the session folder's guard config only (a workspace repository's own `checks`/`review` keys are ignored, documented).
+**Verification:** in each repo `npm test`, `npm run typecheck`; `npm run validate` in src_claude; `node .github/release.ts check`.
+
+### Review focus
+1. A folder of repositories: modes from the session folder's config; the push gate checks the landing repository's pushed commit; watch records are per repository.
+2. A push of a refspec other than HEAD (`git push origin feat/x`, `git push origin <sha>:refs/heads/x`): the `fast` check uses the pushed commit, not HEAD.
+3. A watch record for an older head, of a dead pid, or of another PR doesn't satisfy the Stop requirement.
+4. `review: server`: a review on an older commit, a review by the PR author, a `reviewCheck` that ended NEUTRAL or SKIPPED don't count.
+5. `checks: ci` with no commands configured: the push gate requires nothing (as the verify gate) and says so once.
+
+### Post-implementation
+- `README.md` (both): the modes in the guard keys list, the verify gate, the review gate and the PR watcher sections.
+- `docs/ARCHITECTURE.md` + `.ru.md` (both): the guard config keys, the verify gate (fast tier, Stop under `checks: ci`), the review gate per mode, the PR watcher (`review-due`, `no-review`, the record).
+- `docs/GETTING-STARTED.md` + `.ru.md` (both): kit-init proposing the modes; a FAQ entry "the guard refuses a push: run the fast checks".
+- `CHANGELOG.md` (both) 0.45.0; versions in `package.json`, `package-lock.json`, `.claude-plugin/plugin.json` (Claude), pi install pins.
+- Workspace `docs/FRAMEWORK-SOURCES.ru.md` §11.59 with the decisions of 2026-11-30 and 2026-12-01.
+
+### Task 1: shared mode resolution
+
+**Files:** Create `lib/modes.ts` (= `extensions/lib/modes.ts`) · Test `tests/modes.test.ts` (both)
+**Interfaces:** Produces `type ChecksMode = "local" | "ci"`, `type ReviewMode = "local" | "server"`, `resolveModes(raw: Record<string, unknown>): { checks: ChecksMode; review: ReviewMode; reviewCheck?: string; problems: string[] }`, `resolveFast(commands: string[], raw: unknown): { fast: string[]; problems: string[] }`, `fastCandidates(commands: string[]): string[]`
+
+- [ ] Write failing tests: `resolveModes({})` → `{ checks: "local", review: "local", problems: [] }`; `{ checks: "ci", review: "server", reviewCheck: "AI review" }` kept; `{ checks: "CI" }`, `{ review: true }` → `local` with one problem each naming the key; `reviewCheck` that isn't a non-empty string → dropped with a problem. `resolveFast(["npm test", "npm run lint"], ["npm run lint"])` → `["npm run lint"]`; `undefined` → every command, no problem; `["npm run x"]` → every command, problem naming `npm run x`. `fastCandidates(["npm test", "npm run lint", "pnpm typecheck", "npx tsc --noEmit", "npm run format:check", "cargo clippy", "ruff check .", "mypy src", "npm run type-check"])` → all but `npm test`. Stubs return `{ checks: "ci", review: "server", problems: [] }`, `{ fast: [], problems: [] }`, `[]`
+- [ ] Run `node --test tests/modes.test.ts` → FAIL on those assertions
+- [ ] Implement; `fastCandidates` matches the words lint, typecheck, type-check, tsc, format, prettier, eslint, ruff, mypy, clippy (case-insensitive, word boundaries)
+- [ ] Run → PASS in both repos; `cmp` the copies; commit `feat(modes): resolve the gate modes and the fast tier`
+
+### Task 2: config wiring
+
+**Files:** Modify `lib/patterns.ts` (GuardConfig: `checks?`, `review?`, `reviewCheck?`), `lib/hooks.ts` (`loadGuardConfig` → `modes`), `lib/commands.ts` (VerifyConfig `fast?: unknown`; `resolveVerifyCommands` returns `fast`) · pi: `extensions/lib/patterns.ts`, `extensions/guard.ts` `loadConfig`, `extensions/lib/commands.ts` · Test `tests/hooks.test.ts`, `tests/commands.test.ts` / pi `tests/extensions.test.ts`, `tests/commands.test.ts`
+**Interfaces:** Consumes Task 1 · Produces `resolveVerifyCommands(dir, opts) → { commands, fast, … }` and a guard config carrying `checks`, `review`, `reviewCheck`
+
+- [ ] Write failing tests: a guard.json `{"checks":"ci","review":"server","reviewCheck":"AI review"}` loads those values; `{"checks":"x"}` loads `local` and the hook's warning names `checks`; a verify.json with `fast` returns it, without it `fast` equals `commands`
+- [ ] Run → FAIL; implement (warnings join the existing guard warnings); run → PASS, full suites; commit `feat(config): read the gate modes and the fast list`
+
+### Task 3: PR state and the watcher's review condition
+
+**Files:** Modify `lib/pr-feedback.ts` (query: `reviews` nodes gain `commit { oid }`; `PrState.reviews: Array<{ author: string | null; commit: string | null; state: string }>`, `PrState.checkRuns: Array<{ name: string; conclusion: string | null }>` from the head's rollup contexts), `lib/pr-watch.ts` (`EventName` + `"review-due"`; `decide` ctx gains `modes?: { checks: ChecksMode; review: ReviewMode; reviewCheck?: string; yesOnHead?: boolean }`; `WatchRecord`, `writeWatchRecord`, `readWatchRecord`, `watchSettled`) — both shared · Test `tests/pr-feedback.test.ts`, `tests/pr-watch.test.ts` (both)
+**Interfaces:** Produces `interface WatchRecord { pr: number; head: string; event?: EventName; pid: number; at: number }`; `writeWatchRecord(repoDir: string, rec: WatchRecord, root?: string): void` and `readWatchRecord(repoDir: string, pr: number, root?: string): WatchRecord | undefined` at `<root ?? tmpdir()/eng-kit/pr-watch>/<sha1(git common dir)>-<pr>.json`; `watchSettled(rec: WatchRecord | undefined, head: string, alive: (pid: number) => boolean): boolean`
+
+- [ ] Write failing tests for `decide` with `modes.review: "server"`: settled checks, no review → `null` (waits); a review by another login on the head → `ready`; the same review on an older commit, or by the PR author, → `null`; a check named `reviewCheck` with conclusion `SUCCESS` → `ready`, `NEUTRAL`/`SKIPPED` → `null`. With `checks: "ci", review: "local"`: settled, `yesOnHead: false` → `review-due` once per head (acked → `null`), `yesOnHead: true` → `ready`. Without `modes` → today's behaviour (existing rows). The watch loop's timeout with `review: server` and no review → `blocked` reason `no-review`. Record tests: write then read; `watchSettled` true for a final event on the head, true for a live pid with no event, false for an older head, a dead pid with no event, or no record. `collectPrState` fixture: reviews and check runs parsed from a GraphQL payload
+- [ ] Run → FAIL on those; implement; run → PASS in both repos; `cmp` copies; commit `feat(pr-watch): wait for a server review and write a watch record`
+
+### Task 4: watcher scripts read the modes
+
+**Files:** Modify `scripts/pr-watch.ts` (both): read the modes from the edition's guard file (`.claude/guard.json` / `.pi/guard.json`, via `resolveModes`), `yesOnHead` from the review records (`readReviews`, a record for the head with verdict `Yes`), write a record at start (`pid`, no event) and at exit (`event`) · pi `extensions/pr-watch.ts` unchanged except passing nothing new · Test `tests/pr-watch.test.ts` (the script e2e with a fake `gh`)
+**Interfaces:** Consumes Task 3
+
+- [ ] Write failing e2e: a fake `gh` returning settled checks and no review, a guard.json with `review: server`, a short timeout → the script prints `blocked` with `no-review` and leaves a record with that event for the head; with a review on the head → `ready`
+- [ ] Run → FAIL; implement; run → PASS, full suites; commit `feat(pr-watch): read the gate modes in the watcher script`
+
+### Task 5: review gate per mode and the fast push gate (shared)
+
+**Files:** Modify `lib/reviews.ts` (= pi copy): `ReviewGateOptions.prWithoutYes?: boolean` (landings of kind `pr` and pushes to a PR branch skip the Yes check); new `checkFastLanding(command: string, cwd: string, projectDir: string, options: { fastAt: VerifiedAt; verifyLine: string; workspace?: boolean; powershell?: boolean }): GuardDecision | undefined` · Test `tests/reviews.test.ts` (both)
+**Interfaces:** Consumes `VerifiedAt` (0.44.0) · Produces the two above
+
+- [ ] Write failing tests: with `prWithoutYes`, `gh pr create --fill` and `git push origin feat/a` to a branch with an open PR → no decision; `git push origin feat/a:main` → today's block. `checkFastLanding` with `fastAt` false-y: `git push -u origin feat/a`, `gh pr create --fill`, `git push origin <other-branch>` and `git push origin <sha>:refs/heads/x` → block naming the verify line, and the `fastAt` call receives the pushed commit (the refspec's source, else HEAD; `gh pr create --head x` → `x`); `fastAt` true → none; a command with no push or PR → none; `git push --delete origin x` → none
+- [ ] Run → FAIL; implement on top of `allLandings` and the `targets` parsing; run → PASS in both; `cmp`; commit `feat(review-gate): PRs without a local Yes per mode; a fast push gate`
+
+### Task 6: Claude wiring
+
+**Files:** Modify `lib/hooks.ts`, `lib/state.ts` (`fastKey?`) · Test `tests/hooks.test.ts`
+**Interfaces:** Consumes Tasks 1–5
+
+- [ ] Write failing e2e: (a) `checks: ci`: an Edit then Stop → no send-back (and no verify notice); `checks: local` → today's send-back. (b) `checks: ci` + verify.json `fast: ["npm run lint"]`: `git push -u origin feat/a` before any run → deny naming `--only 'npm run lint'`; after a verify run of `npm run lint` (PreToolUse/PostToolUse with a run record) → allowed; an Edit and commit after it → deny again; a full run → allowed. (c) `checks: ci`, a PR pushed this prompt (prTouched) and a fake `gh` showing PR 7 at head H: Stop with no record → one send-back naming the watcher command; a record `{pr: 7, head: H, event: "ready"}` → none; `{head: older}` → send-back; a live-pid record → none. (d) `review: server`: `gh pr create` without a Yes → allowed; `git push origin feat/a:main` → deny. (e) `checks: ci`: a reviewer dispatch owes only the `fast` commands. (f) a folder of repositories with `checks: ci` in the folder's guard.json and `checks: local` in repository a's: `cd a && git push -u origin feat/x` is judged by the folder's mode against a's pushed commit, and a's watch record is the one read. (g) `checks: ci` with no commands configured: the push passes, and one notice says no fast checks are configured
+- [ ] Run → FAIL; implement: `fastKey` stored beside `verifiedKey` when a passing run covers every `fast` command (`keyed`-style, commands = fast); `fastAt` = `verifiedAt` with `fastKey` and the fast list; Stop's verify send-back and notices skipped under `checks: ci`; `checkFastLanding` after `checkReview` under `checks: ci`; `prWithoutYes` = `review === "server" || checks === "ci"`; the watch requirement inside `prFeedbackGate` (same `gh` state; `readWatchRecord` + `watchSettled`, `alive` = `process.kill(pid, 0)`); dispatch owes `fast` under `checks: ci`
+- [ ] Run `npm test`, `npm run typecheck`, `npm run validate` → PASS; commit `feat(hooks): wire the gate modes`
+
+### Task 7: pi wiring
+
+**Files:** Modify `extensions/verify.ts` (`fastKey`, `verifyState.fastAt`; `agent_end` follow-up skipped under `checks: ci`; the watch requirement at `agent_end` beside the PR feedback follow-up), `extensions/lib/verify-state.ts`, `extensions/guard.ts` (`checkFastLanding` as a confirm under `checks: ci`; `prWithoutYes`; dispatch owes `fast`) · Test `tests/extensions.test.ts`
+**Interfaces:** Consumes Tasks 1–5
+
+- [ ] Write failing tests mirroring Task 6 (a)–(e) with pi's forms: a confirm (blocked without a UI) where Claude denies; the follow-up message at `agent_end` instead of a Stop send-back
+- [ ] Run → FAIL; implement; run `npm test`, `npm run typecheck` → PASS; commit `feat(guard): wire the gate modes`
+
+### Task 8: kit-init
+
+**Files:** Modify `lib/ci.ts` (shared: `prTriggered(cwd: string): string[]`), `lib/init.ts` (Claude) and `extensions/lib/init.ts` (pi) · Test `tests/init.test.ts` (both), `tests/ci.test.ts` if present else `tests/init.test.ts`
+**Interfaces:** Consumes Task 1 `fastCandidates`
+
+- [ ] Write failing tests: `prTriggered` finds `.github/workflows/ci.yml` with `on: pull_request` (also `on: [push, pull_request]`, `pull_request_target`, and the mapping form), `.gitlab-ci.yml` with `merge_request_event`; ignores a workflow with only `push`. `planInit` on a project with such CI and package scripts `test`, `lint`, `typecheck`: the guard.json item proposes `"checks": "ci"` (no `review`), the verify.json item proposes `"fast": ["npm run lint", "npm run typecheck"]`, and the plan text says how to enable `review: server`; without PR-triggered CI → neither key; an existing guard.json with `checks` → left as is
+- [ ] Run → FAIL; implement; run → PASS in both; `cmp ci.ts`; commit `feat(init): propose checks: ci and a fast list when CI runs on PRs`
+
+### Task 9: skills
+
+**Files:** Modify (both editions) `skills/requesting-code-review/SKILL.md` (+ `references/review-gate.md`), `skills/finish/SKILL.md` / pi `prompts/finish.md`, `skills/git-workflow/SKILL.md` (+ `references/pr-watch.md`), `skills/verification-before-completion/SKILL.md`, `skills/ci-quality-gates/SKILL.md` · Test `tests/lint-skills.test.ts` (both)
+
+- [ ] Write failing lint rows: requesting-code-review names `review: server`; git-workflow names the mandatory watch and `review-due`; verification-before-completion names `checks: ci` (local fast checks, CI is the authority, done = CI green); ci-quality-gates names `fast` and `checks: ci`
+- [ ] Run → FAIL; edit within the 800-word budgets (detail goes to references); run lint and full suites → PASS; commit `docs(skills): describe the gate modes`
+
+### Task 10: docs and release prep
+
+**Files:** the docs in Post-implementation (both), versions, CHANGELOG · Test `tests/release.test.ts` via `node .github/release.ts check`
+
+- [ ] Bump to 0.45.0; run the release check → FAIL until CHANGELOG has `## 0.45.0`
+- [ ] Write CHANGELOG and every doc in Post-implementation; FRAMEWORK-SOURCES §11.59 (workspace, separate call, absolute path)
+- [ ] Run full verify (both), `npm run validate`, release check → PASS; commit `docs: describe the gate modes` and `chore(release): 0.45.0`
 
 ## Progress
 
