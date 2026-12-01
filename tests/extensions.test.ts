@@ -2701,6 +2701,7 @@ function reviewRepo() {
 	git("commit", "-qm", "feat: a");
 	const g = fakePi();
 	guard(g.pi, { reviewsRoot: mkdtempSync(join(tmpdir(), "guard-reviews-")) });
+	verify(g.pi);
 	const reviewer = (input: Record<string, unknown>, c = ctx(dir)) => g.emit("tool_call", { toolName: "subagent", toolCallId: `s${Math.random()}`, input }, c);
 	const verdict = (sha: string, v: string, base: string) => `Reviewed BASE: ${base}\nReviewed HEAD: ${sha}\nReady to merge: ${v}`;
 	const reviewed = async (sha: string, v: string, base: string) => {
@@ -2732,6 +2733,8 @@ test("review dispatch: a third round without a Yes asks the user", async () => {
 	writeFileSync(join(r.dir, "a.ts"), "export const a = 2;\n");
 	r.git("commit", "-qam", "fix");
 	await r.reviewed(r.git("rev-parse", "HEAD"), "With fixes", head);
+	// As in a session: the checks pass before the next review.
+	await r.g.tools.get("run_verification").execute("id", {}, undefined, undefined, ctx(r.dir));
 	const declined = ctx(r.dir, { confirm: false });
 	assert.equal((await r.reviewer({ agent: "reviewer", task: "review" }, declined))?.block, true);
 	assert.match(declined.asked[0]!, /two review rounds without a Yes/);
@@ -2742,10 +2745,15 @@ test("review dispatch: a third round without a Yes asks the user", async () => {
 test("/waive-review records a waiver for HEAD, which lands that commit only", async () => {
 	const r = reviewRepo();
 	assert.equal((await r.pr())?.block, true);
+	await r.g.commands.get("waive-review").handler("", ctx(r.dir, { hasUI: false }));
+	assert.equal((await r.pr())?.block, true, "without a UI the command isn't the user's word: nothing waived");
 	const c = ctx(r.dir);
 	await r.g.commands.get("waive-review").handler("", c);
-	assert.match(c.notes.join("\n"), new RegExp(`Waived.*${r.git("rev-parse", "HEAD").slice(0, 7)}`));
-	assert.equal(await r.pr(), undefined, "the waived commit lands");
+	const head = r.git("rev-parse", "HEAD").slice(0, 7);
+	assert.match(c.notes.join("\n"), new RegExp(`Waived by you for ${head} \\(feat/a\\)`));
+	const asked = ctx(r.dir, { confirm: true });
+	assert.equal(await r.pr(asked), undefined, "the user confirms the waived commit");
+	assert.match(asked.asked[0]!, new RegExp(`${head} has no reviewer Yes: the user waived its review`));
 	writeFileSync(join(r.dir, "b.ts"), "export const b = 1;\n");
 	r.git("add", "-A");
 	r.git("commit", "-qm", "b");
@@ -2761,10 +2769,54 @@ test("review gate: a Yes carries to a conflict-free rebase only on verified cont
 	r.git("commit", "-qm", "other");
 	r.git("switch", "-q", "feat/a");
 	r.git("rebase", "-q", "main");
-	verifyState.unverified = true;
+	await r.g.emit("session_start", {}, ctx(r.dir));
 	const asked = ctx(r.dir, { confirm: false });
-	assert.equal((await r.pr(asked))?.block, true);
-	assert.match(asked.asked[0]!, /same change as .*run the checks/);
-	verifyState.unverified = false;
-	assert.equal(await r.pr(), undefined, "verified: the Yes carries");
+	assert.equal((await r.pr(asked))?.block, true, "nothing in this session checked the rebased commit");
+	assert.match(asked.asked[0]!, /same change as [0-9a-f]{7}, whose Yes carries over once the checks pass on it: run the run_verification tool/);
+	assert.doesNotMatch(asked.asked[0]!, /requesting-code-review/);
+	const result = await r.g.tools.get("run_verification").execute("id", {}, undefined, undefined, ctx(r.dir));
+	assert.equal(result.details.ok, true);
+	assert.equal(await r.pr(), undefined, "a passing run of every check proves this content: the Yes carries");
+});
+
+test("guard: starting pi or Claude Code with waive-review is blocked", async () => {
+	const r = reviewRepo();
+	for (const command of ['pi -p "/waive-review"', 'claude -p "/eng-kit:waive-review"']) {
+		const blocked = await r.g.emit("tool_call", { toolName: "bash", input: { command } }, ctx(r.dir));
+		assert.equal(blocked?.block, true, command);
+		assert.match(blocked.reason, /Only the user waives a review/);
+	}
+});
+
+test("review dispatch: in a folder of repositories the rounds are the reviewer's repository's", async () => {
+	const ws = temp("guard-ws-");
+	const reviewsRoot = mkdtempSync(join(tmpdir(), "guard-reviews-"));
+	const gits: Record<string, (...args: string[]) => string> = {};
+	for (const name of ["a", "b"]) {
+		const dir = join(ws, name);
+		mkdirSync(dir);
+		const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout.trim();
+		git("init", "-q", "-b", "main");
+		git("config", "user.email", "t@example.com");
+		git("config", "user.name", "t");
+		writeFileSync(join(dir, "README.md"), "x\n");
+		git("add", "-A");
+		git("commit", "-qm", "init");
+		git("switch", "-qc", "feat/x");
+		writeFileSync(join(dir, "x.ts"), "export const x = 1;\n");
+		git("add", "-A");
+		git("commit", "-qm", "x");
+		gits[name] = git;
+	}
+	const a = gits.a!;
+	const first = a("rev-parse", "HEAD");
+	recordVerdict(join(ws, "a"), first, "No", { promptId: "p1", run: "r1" }, reviewsRoot, { base: a("rev-parse", "main") });
+	writeFileSync(join(ws, "a", "x.ts"), "export const x = 2;\n");
+	a("commit", "-qam", "fix");
+	recordVerdict(join(ws, "a"), a("rev-parse", "HEAD"), "No", { promptId: "p2", run: "r1" }, reviewsRoot, { base: first });
+	const g = fakePi();
+	guard(g.pi, { reviewsRoot });
+	const dispatch = (input: Record<string, unknown>, c = ctx(ws, { confirm: false })) => g.emit("tool_call", { toolName: "subagent", toolCallId: `s${Math.random()}`, input }, c);
+	assert.equal((await dispatch({ agent: "reviewer", task: "review", cwd: "a" }))?.block, true, "a has two rounds");
+	assert.equal(await dispatch({ agent: "reviewer", task: "review", cwd: "b" }), undefined, "b's review isn't held by a's rounds");
 });

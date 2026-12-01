@@ -21,7 +21,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { readProjectJson } from "./lib/config.ts";
 import { checkCommand, checkPath, type GuardConfig, type GuardDecision } from "./lib/patterns.ts";
 import { resolveVerifyCommands } from "./lib/commands.ts";
-import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, waiveReview } from "./lib/reviews.ts";
+import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, waiveReview } from "./lib/reviews.ts";
 import { canonical, projectRepos } from "./lib/repos.ts";
 import { guardBaseline, guardScope, hooksPaths, isGuardBaseline, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./lib/scope.ts";
 import { verifyState } from "./lib/verify-state.ts";
@@ -100,7 +100,7 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 	 * stricter decision wins. Loosening needs this session's trust and, for a subagent, its parent's.
 	 */
 	function check(toolName: string, input: Record<string, unknown>, ctx: ExtensionContext): { decision: GuardDecision; subject: string } | undefined {
-		if (toolName === "subagent") return subagentAgents(input).includes("reviewer") ? { decision: reviewDispatch(ctx), subject: "the reviewer agent" } : undefined;
+		if (toolName === "subagent") return subagentAgents(input).includes("reviewer") ? { decision: reviewDispatch(ctx, input), subject: "the reviewer agent" } : undefined;
 		if (toolName !== "bash" && toolName !== "powershell" && toolName !== "read" && toolName !== "write" && toolName !== "edit") return undefined;
 		const subject = String(toolName === "bash" || toolName === "powershell" ? (input.command ?? "") : (input.path ?? ""));
 		const rec = record ?? take(ctx);
@@ -135,9 +135,10 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 		const workspace = scope.repos.size === 0 ? undefined : { cwd: ctx.cwd, repos: [...scope.repos.keys()].map((dir) => basename(dir)), dirsFor: (repo: string) => scope.repos.get(repo)?.workDocs ?? workDocs, powershell, slow: verifyState.slowParts };
 		if (decision.action !== "block") decision = checkWorkDocs(subject, project, workDocs, workspace) ?? decision;
 		if (decision.action !== "block") decision = join(decision, checkGateFiles(subject, ctx.cwd, project, GUARD_FILE, scope.kind !== "repo"));
+		if (decision.action !== "block") decision = join(decision, checkWaiverLaunch(subject));
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const gate = { missing: "confirm" as const, waiver: 'by confirming, or "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifiedAt(ctx, where, sha) };
+			const gate = { missing: "confirm" as const, waiver: 'by confirming, for one commit with /waive-review (its landing then asks), or with "reviewGate": false in .pi/guard.json', verify: resolveVerifyCommands(project, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (_where: string, sha: string) => verifyState.verifiedAt?.(ctx, sha) ?? "the checks pass on it: run the run_verification tool" };
 			decision = join(decision, checkReview(subject, ctx.cwd, project, gate, options.reviewsRoot));
 		}
 		return decision;
@@ -147,14 +148,17 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 	 * A reviewer subagent about to start: blocked while the edits are unverified (its verdict would only count as
 	 * Inconclusive), and a question to the user before a third round without a Yes. The review gate's waiver turns it off.
 	 */
-	function reviewDispatch(ctx: ExtensionContext): GuardDecision {
+	function reviewDispatch(ctx: ExtensionContext, input: Record<string, unknown>): GuardDecision {
 		const rec = record ?? take(ctx);
 		if (loadConfig(ctx, rec.cwd, rec.cwd, ctx.isProjectTrusted() && parentTrusted).reviewGate === false) return { action: "allow" };
 		const { commands } = resolveVerifyCommands(ctx.cwd, { detect: false });
 		if (verifyState.unverified && commands.length > 0) verifyState.creditByContent?.(ctx);
 		const unverified = verifyState.unverified && commands.length > 0;
+		// The branch under review is the checkout the reviewer runs in (the call's `cwd`); from a folder of repositories itself, any of them.
+		const where = typeof input.cwd === "string" ? resolve(ctx.cwd, input.cwd) : ctx.cwd;
 		const { kind, repos } = projectRepos(ctx.cwd);
-		const dirs = kind === "workspace" ? repos.map((r) => joinPath(ctx.cwd, r)) : [ctx.cwd];
+		const inRepo = kind === "workspace" ? repos.map((r) => joinPath(ctx.cwd, r)).find((dir) => where === dir || where.startsWith(dir + "/")) : where;
+		const dirs = inRepo !== undefined ? [inRepo] : repos.map((r) => joinPath(ctx.cwd, r));
 		const rounds = Math.max(0, ...dirs.map((dir) => branchRounds(dir, ctx.cwd, options.reviewsRoot)));
 		const how = `the run_verification tool (or: ${commands.map((c) => `\`${c}\``).join(", ")})`;
 		return checkReviewDispatch({ unverified, owed: commands, verifyLine: how, rounds }) ?? { action: "allow" };
@@ -163,9 +167,11 @@ export default function guardExtension(pi: ExtensionAPI, options: { reviewsRoot?
 	pi.registerCommand("waive-review", {
 		description: "Waive the review gate for the current HEAD: it lands that exact commit without a reviewer Yes",
 		handler: async (_args, ctx) => {
-			const result = waiveReview(ctx.cwd, { promptId: `${session}-${prompt}-waiver`, run: "user-waiver" }, options.reviewsRoot);
-			const done = result.waived.map((w) => `${w.sha.slice(0, 7)}${w.dir === ctx.cwd ? "" : ` in ${relative(ctx.cwd, w.dir)}`}`);
-			if (done.length > 0) ctx.ui.notify(`Review gate: Waived by you for ${done.join(", ")}. It lands that exact commit only; any later change needs a review or another waiver.`, "info");
+			// Print and JSON runs (and a pi started by a tool or another pi) have no UI: there, the waiver isn't the user's word.
+			if (!ctx.hasUI) return;
+			const result = waiveReview(ctx.cwd, { promptId: `${session}-${prompt}-waiver`, run: "user-waiver" }, options.reviewsRoot, ctx.cwd);
+			const done = result.waived.map((w) => `${w.sha.slice(0, 7)}${w.branch ? ` (${w.branch})` : ""}${relative(ctx.cwd, w.dir) === "" ? "" : ` in ${relative(ctx.cwd, w.dir)}`}`);
+			if (done.length > 0) ctx.ui.notify(`Review gate: Waived by you for ${done.join(", ")}. Landing that exact commit asks you to confirm; any later change needs a review or another waiver.`, "info");
 			if (result.problems.length > 0) ctx.ui.notify(`Review gate: ${result.problems.join("; ")}.`, "warning");
 		},
 	});
@@ -333,24 +339,14 @@ function within(parent: string, child: string): boolean {
 	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-/** A root's guard config (the session folder's, or a workspace repository's); loosening only in a trusted project. */
-/** `trusted`: whether loosening counts (this session's trust and, for a subagent, its parent's). */
 /** The agents a pi-subagents call starts: a single `agent`, parallel `tasks` or a `chain`. */
 function subagentAgents(input: Record<string, unknown>): string[] {
 	const steps = [input, ...(Array.isArray(input.tasks) ? input.tasks : []), ...(Array.isArray(input.chain) ? input.chain : [])];
 	return steps.flatMap((step) => (step && typeof step === "object" && typeof (step as { agent?: unknown }).agent === "string" ? [(step as { agent: string }).agent] : []));
 }
 
-/** Whether the checks passed on content equal to `sha`: nothing unverified, HEAD at `sha`, nothing changed on top of it. */
-function verifiedAt(ctx: ExtensionContext, where: string, sha: string): boolean {
-	if (verifyState.unverified) verifyState.creditByContent?.(ctx);
-	if (verifyState.unverified && resolveVerifyCommands(ctx.cwd, { detect: false }).commands.length > 0) return false;
-	const git = (...args: string[]) => spawnSync("git", args, { cwd: where, encoding: "utf8", timeout: 5000 });
-	const head = git("rev-parse", "HEAD");
-	const status = git("status", "--porcelain");
-	return head.status === 0 && head.stdout.trim() === sha && status.status === 0 && status.stdout.trim() === "";
-}
-
+/** A root's guard config (the session folder's, or a workspace repository's); loosening only in a trusted project. */
+/** `trusted`: whether loosening counts (this session's trust and, for a subagent, its parent's). */
 function loadConfig(ctx: ExtensionContext, root = ctx.cwd, project = ctx.cwd, trusted = ctx.isProjectTrusted()): GuardConfig {
 	const label = root === project ? GUARD_FILE : `${relative(project, root)}/${GUARD_FILE}`;
 	const raw = readProjectJson<GuardConfig>(root, "guard");

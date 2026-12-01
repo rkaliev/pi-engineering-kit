@@ -26,7 +26,7 @@ import { guardScope } from "./lib/scope.ts";
 import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./lib/pr-feedback.ts";
 import { touchedPrs } from "./lib/reviews.ts";
 import { verifyState } from "./lib/verify-state.ts";
-import { callChangesSplit, contentKey, ignoredPath, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./lib/worktree.ts";
+import { callChangesSplit, cleanAt, contentKey, ignoredPath, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./lib/worktree.ts";
 
 const TAIL_CHARS = 4000;
 const DEFAULT_TIMEOUT_SEC = 600;
@@ -96,7 +96,9 @@ export default function verifyExtension(pi: ExtensionAPI) {
 	const markGreen = (commands: string[], all: string[], ctx: ExtensionContext, keyTree?: Tree) => {
 		for (const c of commands) greenSinceEdit.add(c);
 		if (all.length > 0 && all.every((c) => greenSinceEdit.has(c))) {
-			if (unverified) verifiedKey = keyTree && !gitOff ? contentKey(ctx.cwd, keyTree, all, { ignore: resolveIgnore(ctx.cwd) }) : undefined;
+			// Also when already verified (a new session starts so), if this call ran every check: it proves this content,
+			// which a Yes carried across a rebase needs (`verifiedAt`).
+			if (unverified || all.every((c) => commands.includes(c))) verifiedKey = keyTree && !gitOff ? contentKey(ctx.cwd, keyTree, all, { ignore: resolveIgnore(ctx.cwd) }) : undefined;
 			unverified = verifyState.unverified = false;
 			edited = [];
 		}
@@ -129,6 +131,15 @@ export default function verifyExtension(pi: ExtensionAPI) {
 		return now;
 	};
 	verifyState.creditByContent = (ctx) => creditByContent(ctx);
+	verifyState.verifiedAt = (ctx, sha) => {
+		const { commands, error } = resolveVerifyCommands(ctx.cwd);
+		if (error || commands.length === 0) return "checks are configured and pass on it (none can be read here, so the Yes can't carry: review this commit)";
+		const run = "the checks pass on it: run the run_verification tool";
+		const now = treeFingerprint(ctx.cwd, resolveIgnore(ctx.cwd), {}, { skip: [...slowParts], previous: tree });
+		if (!now || !cleanAt(now, sha)) return `${sha.slice(0, 7)} is checked out with nothing changed on top of it (commit or stash the rest), and ${run}`;
+		if (unverified || verifiedKey === undefined || gitOff) return run;
+		return contentKey(ctx.cwd, now, commands, { ignore: resolveIgnore(ctx.cwd) }) === verifiedKey ? true : run;
+	};
 
 	/**
 	 * Counts edited `paths`: each owes the commands whose verify.json `paths` cover it (every command without an entry),

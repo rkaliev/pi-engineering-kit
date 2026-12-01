@@ -18,6 +18,11 @@ interface SharedState {
 	 * before calling a review Inconclusive. Returns the fingerprint it credited on, or `undefined`.
 	 */
 	creditByContent?: (ctx: ExtensionContext) => Tree | undefined;
+	/**
+	 * Whether the checks passed on exactly `sha`'s content (checked out, nothing changed on top, the content key of the
+	 * last passing run of every check): `true`, or what must happen first. The guard's review gate carries a Yes only then.
+	 */
+	verifiedAt?: (ctx: ExtensionContext, sha: string) => true | string;
 }
 const store = globalThis as typeof globalThis & { [KEY]?: SharedState };
 
