@@ -1,6 +1,6 @@
 # Gate modes for projects with CI and a server reviewer
 
-Status: plan approved (2026-12-01)
+Status: in progress
 <!-- draft → design approved (YYYY-MM-DD) → plan approved (YYYY-MM-DD) → in progress. Lives only on its work branch at docs/tasks/YYYY-MM-DD-<slug>.md: when the work is finished, what lasts moves to docs/ and this file is deleted. -->
 Base: 98dec66
 Links: workspace study of fortune-os gates (2026-11-30); 0.44.0 task (lighter local review, released); FRAMEWORK-SOURCES §11.58
@@ -125,10 +125,10 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 **Files:** Create `lib/modes.ts` (= `extensions/lib/modes.ts`) · Test `tests/modes.test.ts` (both)
 **Interfaces:** Produces `type ChecksMode = "local" | "ci"`, `type ReviewMode = "local" | "server"`, `resolveModes(raw: Record<string, unknown>): { checks: ChecksMode; review: ReviewMode; reviewCheck?: string; problems: string[] }`, `resolveFast(commands: string[], raw: unknown): { fast: string[]; problems: string[] }`, `fastCandidates(commands: string[]): string[]`
 
-- [ ] Write failing tests: `resolveModes({})` → `{ checks: "local", review: "local", problems: [] }`; `{ checks: "ci", review: "server", reviewCheck: "AI review" }` kept; `{ checks: "CI" }`, `{ review: true }` → `local` with one problem each naming the key; `reviewCheck` that isn't a non-empty string → dropped with a problem. `resolveFast(["npm test", "npm run lint"], ["npm run lint"])` → `["npm run lint"]`; `undefined` → every command, no problem; `["npm run x"]` → every command, problem naming `npm run x`. `fastCandidates(["npm test", "npm run lint", "pnpm typecheck", "npx tsc --noEmit", "npm run format:check", "cargo clippy", "ruff check .", "mypy src", "npm run type-check"])` → all but `npm test`. Stubs return `{ checks: "ci", review: "server", problems: [] }`, `{ fast: [], problems: [] }`, `[]`
-- [ ] Run `node --test tests/modes.test.ts` → FAIL on those assertions
-- [ ] Implement; `fastCandidates` matches the words lint, typecheck, type-check, tsc, format, prettier, eslint, ruff, mypy, clippy (case-insensitive, word boundaries)
-- [ ] Run → PASS in both repos; `cmp` the copies; commit `feat(modes): resolve the gate modes and the fast tier`
+- [x] Write failing tests: `resolveModes({})` → `{ checks: "local", review: "local", problems: [] }`; `{ checks: "ci", review: "server", reviewCheck: "AI review" }` kept; `{ checks: "CI" }`, `{ review: true }` → `local` with one problem each naming the key; `reviewCheck` that isn't a non-empty string → dropped with a problem. `resolveFast(["npm test", "npm run lint"], ["npm run lint"])` → `["npm run lint"]`; `undefined` → every command, no problem; `["npm run x"]` → every command, problem naming `npm run x`. `fastCandidates(["npm test", "npm run lint", "pnpm typecheck", "npx tsc --noEmit", "npm run format:check", "cargo clippy", "ruff check .", "mypy src", "npm run type-check"])` → all but `npm test`. Stubs return `{ checks: "ci", review: "server", problems: [] }`, `{ fast: [], problems: [] }`, `[]`
+- [x] Run `node --test tests/modes.test.ts` → FAIL on those assertions
+- [x] Implement; `fastCandidates` matches the words lint, typecheck, type-check, tsc, format, prettier, eslint, ruff, mypy, clippy (case-insensitive, word boundaries)
+- [x] Run → PASS in both repos; `cmp` the copies; commit `feat(modes): resolve the gate modes and the fast tier`
 
 ### Task 2: config wiring
 
@@ -204,4 +204,6 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 
 ## Progress
 
-None yet
+- Baseline (2026-12-01): full kit verify, 6/6 PASS.
+- Drift: none (plan written at this HEAD). Pre-flight: the Interfaces of Tasks 1–8 agree.
+- Task 1: complete (pi 762c19d..6bec5be; modes.test.ts 6/6 in both; verify --only typecheck and test of both editions → PASS)
