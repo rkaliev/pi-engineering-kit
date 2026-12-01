@@ -191,8 +191,8 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 
 **Files:** Modify (both editions) `skills/requesting-code-review/SKILL.md` (+ `references/review-gate.md`), `skills/finish/SKILL.md` / pi `prompts/finish.md`, `skills/git-workflow/SKILL.md` (+ `references/pr-watch.md`), `skills/verification-before-completion/SKILL.md`, `skills/ci-quality-gates/SKILL.md` · Test `tests/lint-skills.test.ts` (both)
 
-- [ ] Write failing lint rows: requesting-code-review names `review: server`; git-workflow names the mandatory watch and `review-due`; verification-before-completion names `checks: ci` (local fast checks, CI is the authority, done = CI green); ci-quality-gates names `fast` and `checks: ci`
-- [ ] Run → FAIL; edit within the 800-word budgets (detail goes to references); run lint and full suites → PASS; commit `docs(skills): describe the gate modes`
+- [x] Write failing lint rows: requesting-code-review names `review: server`; git-workflow names the mandatory watch and `review-due`; verification-before-completion names `checks: ci` (local fast checks, CI is the authority, done = CI green); ci-quality-gates names `fast` and `checks: ci`
+- [x] Run → FAIL; edit within the 800-word budgets (detail goes to references); run lint and full suites → PASS; commit `docs(skills): describe the gate modes`
 
 ### Task 10: docs and release prep
 
@@ -230,3 +230,7 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 - Ruling: kit-init leaves an existing guard.json or verify.json as it is (it never rewrites them; only settings.json is merged) and names the key to add in the plan line instead — cost if wrong: the user adds one line by hand.
 - Ruling: the proposed `fast` list keeps the verification commands' order (`npm run typecheck`, `npm run lint`), as `resolveFast` does, not the order the plan step wrote; it is omitted when the candidates are all or none of the commands (every command then counts as fast anyway).
 - Task 8: complete (eng-kit 57ab4a8..dd8aaf2, pi 25cd385..a692e2e; the two new init tests seen failing first against a `prTriggered` stub in both; init tests 22/22 Claude, 19/19 pi; kit verify from the workspace root → PASS)
+- Ruling: the PR body template moved from git-workflow's SKILL.md to `references/pr-body.md` (linked from option 2), and requesting-code-review drops a sentence its gate reference already states (a round can't skip a reviewed commit; a rewritten history restarts from the merge-base), so both skills stay within 800 words with the modes added — cost if wrong: an agent writing a PR body has to open the reference.
+- Ruling: under `review: server` alone (`checks: local`) the skills say the PR waits for the full checks, not the fast ones; only `checks: ci` narrows the local run.
+- Note: the lint rows were written after the skill edits in this task; RED was proven by stashing the edited skills and running the new rows against the previous texts (both editions: FAIL on `review: server`).
+- Task 9: complete (eng-kit 3b4b82b..ea31a02, pi d2ecc54..b349107; kit verify from the workspace root → PASS; plugin validate passed; word counts ≤ 800)
