@@ -1,11 +1,11 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Item, PrState } from "../extensions/lib/pr-feedback.ts";
-import { decide, eventId, watch } from "../extensions/lib/pr-watch.ts";
+import { decide, eventId, readWatchRecord, watch, watchSettled, writeWatchRecord } from "../extensions/lib/pr-watch.ts";
 
 const QUIET = 120_000;
 const item = (id: string): Item => ({ id, kind: "thread", author: "bob", url: `https://x/${id}`, excerpt: "rename this" });
@@ -203,7 +203,7 @@ const transient: Reply = { code: 1, stderr: "HTTP 502: Bad Gateway" };
  * Runs `watch` on `replies` with a fake clock; returns the event, the sleeps and the clock at the end. Started by
  * branch, the first reply also answers the branch lookup (one more gh call), so it is given twice.
  */
-async function run(replies: Reply[], opts: { number?: number; timeoutMs?: number; intervalMs?: number } = {}) {
+async function run(replies: Reply[], opts: { number?: number; timeoutMs?: number; intervalMs?: number; modes?: Parameters<typeof watch>[0]["modes"] } = {}) {
 	const fake = fakeGhSequence(opts.number === undefined ? [replies[0]!, ...replies] : replies);
 	let clock = 0;
 	const sleeps: number[] = [];
@@ -216,6 +216,7 @@ async function run(replies: Reply[], opts: { number?: number; timeoutMs?: number
 		quietMs: QUIET,
 		gh: fake.gh,
 		config: {},
+		modes: opts.modes,
 		now: () => clock,
 		sleep: async (ms) => {
 			sleeps.push(ms);
@@ -294,3 +295,62 @@ test("pr-watch CLI: --ack with two ids suppresses both", () => {
 	const third = cli(fake, "--pr", "48", "--no-config", "--ack", second.event?.ack ?? "", "--timeout", "1", "--interval", "1");
 	assert.deepEqual([third.code, third.event?.event, third.event?.reason], [0, "blocked", "timeout"]);
 });
+
+// ---- Gate modes: the server review, review-due, the watch record ----
+
+const SERVER = { checks: "local" as const, review: "server" as const };
+/** `decide` past the quiet period, with gate modes. */
+const settled = (s: PrState, modes: Parameters<typeof decide>[1]["modes"], acked: string[] = []) => decide(s, { acked, headSeenAt: 0, now: QUIET, quietMs: QUIET, modes });
+
+test("review: server waits for a review by someone other than the PR's author on the head", () => {
+	const base = { author: "me", checkRuns: [] };
+	assert.equal(settled(snap({ ...base, reviews: [] }), SERVER), null, "no review yet");
+	assert.equal(settled(snap({ ...base, reviews: [{ author: "bob", commit: "old999", state: "APPROVED" }] }), SERVER), null, "a review of an older commit");
+	assert.equal(settled(snap({ ...base, reviews: [{ author: "me", commit: "abc123", state: "COMMENTED" }] }), SERVER), null, "the author's own review");
+	assert.equal(settled(snap({ ...base, reviews: [{ author: "bob", commit: "abc123", state: "COMMENTED" }] }), SERVER)?.event, "ready");
+	assert.equal(settled(snap({ ...base, reviews: [] }), { checks: "local", review: "local" })?.event, "ready", "review: local doesn't wait");
+	assert.equal(settled(snap({ ...base, reviews: [] }), undefined)?.event, "ready", "no modes: as before");
+});
+
+test("review: server also counts a successful check named reviewCheck", () => {
+	const modes = { ...SERVER, reviewCheck: "AI review" };
+	const run = (conclusion: string) => settled(snap({ author: "me", reviews: [], checkRuns: [{ name: "AI review", conclusion }] }), modes);
+	assert.equal(run("SUCCESS")?.event, "ready");
+	assert.equal(run("NEUTRAL"), null);
+	assert.equal(run("SKIPPED"), null);
+	assert.equal(settled(snap({ author: "me", reviews: [], checkRuns: [{ name: "other", conclusion: "SUCCESS" }] }), modes), null, "another check's name");
+});
+
+test("checks: ci with review: local says review-due once per head, and ready only with a Yes on the head", () => {
+	const s = snap({ author: "me", reviews: [], checkRuns: [] });
+	const due = settled(s, { checks: "ci", review: "local", yesOnHead: false });
+	assert.equal(due?.event, "review-due");
+	assert.equal(settled(s, { checks: "ci", review: "local", yesOnHead: false }, [eventId("review-due", s)]), null, "acked: keep waiting");
+	assert.notEqual(eventId("review-due", s), eventId("review-due", snap({ head: "def456" })), "per head");
+	assert.equal(settled(s, { checks: "ci", review: "local", yesOnHead: true })?.event, "ready");
+});
+
+test("watch: review: server with no review ends in blocked: no-review at the timeout", async () => {
+	const r = await run([pull(), pull(), pull(), pull()], { timeoutMs: 90_000, intervalMs: 30_000, modes: SERVER });
+	assert.deepEqual([r.event.event, r.event.reason], ["blocked", "no-review"]);
+});
+
+test("watch records: written, read back, and settled only for the head they name", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-record-"));
+	made.push(repo);
+	spawnSync("git", ["init", "-q"], { cwd: repo });
+	const root = mkdtempSync(join(tmpdir(), "watch-records-"));
+	made.push(root);
+	assert.equal(readWatchRecord(repo, 7, root), undefined);
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, root);
+	mkdirSync(join(repo, "sub"));
+	assert.deepEqual(readWatchRecord(join(repo, "sub"), 7, root), { pr: 7, head: "abc123", pid: 4242, at: 1 }, "found from a subfolder of the repository");
+	const alive = (pid: number) => pid === 4242;
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: 1 }, "abc123", alive), true, "a live watcher");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1 }, "abc123", alive), false, "a dead watcher with no event");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1, event: "ready" }, "abc123", alive), true, "a final event for the head");
+	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 1, at: 1, event: "ready" }, "abc123", alive), false, "an older head");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1, event: "feedback" }, "abc123", alive), false, "not a final event");
+	assert.equal(watchSettled(undefined, "abc123", alive), false);
+});
+

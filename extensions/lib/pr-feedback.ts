@@ -70,9 +70,10 @@ export interface PrData {
 	/** The head branch is in a fork; `headRepositoryOwner` says whose. */
 	isCrossRepository?: boolean;
 	headRepositoryOwner?: { login: string } | null;
+	author?: { login: string } | null;
 	commits?: Connection<{ commit: { oid: string; statusCheckRollup?: { state: string; contexts?: Connection<{ __typename?: string; name?: string; conclusion?: string | null; context?: string; state?: string }> } | null } }>;
 	reviewThreads: Connection<{ id: string; isResolved: boolean; path?: string | null; line?: number | null; comments: Connection<Comment> }>;
-	reviews: Connection<{ id: string; author: Author | null; body: string; state: string; url: string; submittedAt: string | null }>;
+	reviews: Connection<{ id: string; author: Author | null; body: string; state: string; url: string; submittedAt: string | null; commit?: { oid: string } | null }>;
 	latestOpinionatedReviews: Connection<{ id: string; author: Author | null; state: string; url: string }>;
 	comments: Connection<Comment>;
 }
@@ -199,6 +200,12 @@ export interface PrState {
 	error: string | null;
 	/** False when the repository's remotes aren't on a GitHub host: the gate stays silent there. */
 	github: boolean;
+	/** The PR's author (the PR watcher's server review must come from someone else). */
+	author?: string | null;
+	/** The PR's submitted reviews, with the commit each one reviewed. */
+	reviews?: Array<{ author: string | null; commit: string | null; state: string }>;
+	/** The head's checks by name (a check run's conclusion, a status's state). */
+	checkRuns?: Array<{ name: string; conclusion: string | null }>;
 }
 
 const AUTHOR = "author { login __typename }";
@@ -221,12 +228,12 @@ export const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      number url state mergeable isCrossRepository headRepositoryOwner { login }
+      number url state mergeable isCrossRepository headRepositoryOwner { login } author { login }
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { nodes {
         __typename ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }
       reviewThreads(last: 100) { totalCount nodes { id isResolved path line
         comments(last: 1) { totalCount nodes { id body url createdAt ${AUTHOR} } } } }
-      reviews(last: 100) { totalCount nodes { id state body url submittedAt ${AUTHOR} } }
+      reviews(last: 100) { totalCount nodes { id state body url submittedAt commit { oid } ${AUTHOR} } }
       latestOpinionatedReviews(first: 100) { totalCount nodes { id state url ${AUTHOR} } }
       comments(last: 100) { totalCount nodes { id body url createdAt ${AUTHOR} } }
     }
@@ -360,6 +367,9 @@ export function collectPrState(opts: { dir: string; branch?: string; number?: nu
 		problems,
 		error: null,
 		github: true,
+		author: node.author?.login ?? null,
+		reviews: node.reviews.nodes.map((r) => ({ author: r.author?.login ?? null, commit: r.commit?.oid ?? null, state: r.state })),
+		checkRuns: contexts.map((c) => ({ name: c.name ?? c.context ?? "unnamed check", conclusion: c.conclusion ?? c.state ?? null })),
 	};
 }
 
