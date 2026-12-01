@@ -5,12 +5,14 @@
  * background. It waits by the project's gate modes (`checks`, `review`, `reviewCheck` in guard.json) and leaves a watch
  * record (lib/pr-watch.ts) for the hooks: the head it watches, and the final event.
  * Usage: node pr-watch.ts [--repo <dir>] [--branch <name>] [--pr <number>] [--ack <token>] [--timeout <s>]
- *        [--interval <s>] [--quiet <s>] [--no-config]
+ *        [--interval <s>] [--quiet <s>] [--no-config] [--checks local|ci] [--review local|server] [--review-check <name>]
+ * The mode flags are the session's (the hooks name them); without them it reads the repository's `.pi/guard.json`.
  * `--ack` takes the `ack` of the event just handled, so the same evidence doesn't return. Defaults: timeout 3600,
  * interval 30, quiet 120 (a head's checks count as settled only after this). Always exits 0.
  */
 import { resolve } from "node:path";
 import { projectFeedbackConfig, projectModes } from "../extensions/lib/pr-feedback.ts";
+import { resolveModes } from "../extensions/lib/modes.ts";
 import { NOTE, watch, writeWatchRecord, type WatchEvent } from "../extensions/lib/pr-watch.ts";
 import { readReviews } from "../extensions/lib/reviews.ts";
 
@@ -26,7 +28,8 @@ function seconds(name: string, fallback: number): number {
 const dir = resolve(arg("--repo") ?? process.cwd());
 const pr = Number(arg("--pr"));
 const noConfig = process.argv.includes("--no-config");
-const modes = noConfig ? undefined : projectModes(dir);
+const given = ["--checks", "--review", "--review-check"].some((f) => process.argv.includes(f));
+const modes = given ? resolveModes({ checks: arg("--checks"), review: arg("--review"), reviewCheck: arg("--review-check") }) : noConfig ? undefined : projectModes(dir, ".pi");
 let event: WatchEvent;
 try {
 	event = await watch({

@@ -1974,17 +1974,43 @@ test("checkFastLanding: a push or a new PR needs the fast checks on the commit i
 	];
 	for (const [command, sent] of cases) {
 		seen.length = 0;
-		const d = checkFastLanding(command, r.dir, r.dir, missing);
+		const d = checkFastLanding(command, r.dir, missing);
 		assert.equal(d?.action, "block", command);
 		assert.match(d!.reason!, /node kit\/verify\.ts --only 'npm run lint'/);
 		assert.deepEqual(seen, [sent], `${command} checks the commit it sends`);
 	}
 	const ok = { fastAt: () => true as const, verifyLine: "x" };
-	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, r.dir, ok), undefined);
-	assert.equal(checkFastLanding("git status && npm test", r.dir, r.dir, missing), undefined, "no push, no PR");
-	assert.equal(checkFastLanding("git push --delete origin x", r.dir, r.dir, missing), undefined, "deleting a branch sends no commit");
-	assert.equal(checkFastLanding("gh pr merge 7", r.dir, r.dir, missing), undefined, "a merge is the review gate's");
-	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, r.dir, { fastAt: () => ({ cannot: "no verification commands" }), verifyLine: "x" }), undefined, "nothing that could run");
-	const phrase = checkFastLanding("git push -u origin feat/a", r.dir, r.dir, { ...missing, verifyLine: 'the run_verification tool with only: ["npm run lint"]' });
+	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, ok), undefined);
+	assert.equal(checkFastLanding("git status && npm test", r.dir, missing), undefined, "no push, no PR");
+	assert.equal(checkFastLanding("git push --delete origin x", r.dir, missing), undefined, "deleting a branch sends no commit");
+	assert.equal(checkFastLanding("gh pr merge 7", r.dir, missing), undefined, "a merge is the review gate's");
+	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, { fastAt: () => ({ cannot: "no verification commands" }), verifyLine: "x" })?.action, "confirm", "a check it can't make asks, naming why (round 1, R4)");
+	const phrase = checkFastLanding("git push -u origin feat/a", r.dir, { ...missing, verifyLine: 'the run_verification tool with only: ["npm run lint"]' });
 	assert.match(phrase!.reason!, /: run the run_verification tool with only: \["npm run lint"\], then push again/, "verifyLine is a phrase, as checkReviewDispatch's is");
+});
+
+test("sent-commit gate: a commit, switch or amend before the push in one command asks for the push on its own", () => {
+	const r = repo();
+	const ok = { fastAt: () => true as const, verifyLine: "x" };
+	for (const command of ["git add -A && git commit -qm x && git push -u origin feat/a", "git switch -c feat/b && git push -u origin feat/b", "git commit --amend --no-edit && git push"]) {
+		const d = checkFastLanding(command, r.dir, ok);
+		assert.equal(d?.action, "block", command);
+		assert.match(d!.reason!, /as its own command/, command);
+	}
+	assert.equal(checkFastLanding("git status && npm test && git push -u origin feat/a", r.dir, { ...ok, verify: ["npm test"] }), undefined, "read-only steps and the checks may come first");
+});
+
+test("sent-commit gate: an unresolvable source and a working tree that differs from the commit are named", () => {
+	const r = repo();
+	const missing = { fastAt: () => "the fast checks pass on it", verifyLine: "the checks" };
+	const fork = checkFastLanding("gh pr create --head someone:feat/zzz --fill", r.dir, { fastAt: () => true as const, verifyLine: "x" });
+	assert.equal(fork?.action, "block");
+	assert.match(fork!.reason!, /can't resolve/);
+	writeFileSync(join(r.dir, "scratch.ts"), "x\n");
+	const dirty = checkFastLanding("git push -u origin feat/a", r.dir, missing);
+	assert.match(dirty!.reason!, /scratch\.ts/);
+	assert.match(dirty!.reason!, /commit, stash or ignore/);
+	const all = checkFastLanding("git push -u origin feat/a", r.dir, { ...missing, label: "Checks", rest: "" });
+	assert.match(all!.reason!, /^Checks: /);
+	assert.doesNotMatch(all!.reason!, /CI runs the rest/);
 });

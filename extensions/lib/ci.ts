@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 /** CI configuration files the kit knows how to read, relative to the project root. */
 const CI_FILES = [".gitlab-ci.yml", "Jenkinsfile", "bitbucket-pipelines.yml", "azure-pipelines.yml", ".circleci/config.yml"];
@@ -160,4 +161,41 @@ export function ciCoverage(cwd: string, commands: string[]): CiCoverage {
 		workDocsCheck: text.includes(WORK_DOCS_MARKER),
 		hygieneCheck: text.includes(HYGIENE_MARKER),
 	};
+}
+
+/** `glab ci status … --live`, the pipeline watch git-workflow names for GitLab. */
+const GLAB_WATCH = /\bglab\s+ci\s+status\b[^\n;&|]*\s--live\b/;
+
+/** A folder's git top folder, or undefined outside git. */
+function topOf(dir: string): string | undefined {
+	const r = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5000 });
+	return r.status === 0 ? r.stdout.trim() : undefined;
+}
+
+/**
+ * The repositories (top folders) whose pipeline a prompt watched after its last push there, once a shell call ran: a
+ * push (`touched`, lib/reviews.ts `touchedPrs`) forgets its repository, and `glab ci status --live` run in a repository
+ * (from its folder, or after a leading `cd <dir> &&`) records it. `undefined` when the call changes nothing.
+ */
+export function mrWatchedAfter(shell: string, cwd: string, touched: Array<{ dir: string }>, watched: string[]): string[] | undefined {
+	const pushed = new Set(touched.map((t) => topOf(t.dir)).filter((d): d is string => d !== undefined));
+	const lead = /^\s*cd\s+("[^"]+"|'[^']+'|\S+)\s*&&/.exec(shell);
+	const seen = GLAB_WATCH.test(shell) ? topOf(lead ? resolve(cwd, lead[1]!.replace(/^["']|["']$/g, "")) : cwd) : undefined;
+	if (pushed.size === 0 && seen === undefined) return undefined;
+	const kept = watched.filter((d) => !pushed.has(d));
+	return seen === undefined || kept.includes(seen) ? kept : [...kept, seen];
+}
+
+/**
+ * The branches a prompt pushed in a GitLab repository whose CI runs on merge requests (its `origin` isn't on GitHub, and
+ * its `.gitlab-ci.yml` names merge requests: `prTriggered`), with no pipeline watch after the push (`watched`).
+ */
+export function gitlabUnwatched(touched: Array<{ dir: string; branch?: string }>, watched: string[]): Array<{ dir: string; branch?: string }> {
+	return touched.flatMap((t) => {
+		const top = topOf(t.dir);
+		if (top === undefined || watched.includes(top)) return [];
+		const remote = spawnSync("git", ["-C", top, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 5000 });
+		if (remote.status === 0 && /github\.com/i.test(remote.stdout)) return [];
+		return prTriggered(top).includes(".gitlab-ci.yml") ? [{ dir: top, branch: t.branch }] : [];
+	});
 }

@@ -24,8 +24,11 @@ interface SharedState {
 	 * it. The guard's review gate carries a Yes only on `true`.
 	 */
 	verifiedAt?: (ctx: ExtensionContext, where: string, sha: string) => true | string | { cannot: string };
-	/** `verifiedAt` for the fast tier (`checks: "ci"`): the commands verify.json `fast` lists, and the key their last passing run stored. */
-	fastAt?: (ctx: ExtensionContext, where: string, sha: string) => true | string | { cannot: string };
+	/**
+	 * What the gate modes ask of a commit a push sends: the fast tier (`fastKey`, `ci` true) or every check (`verifiedKey`).
+	 * No commands at all: `true` (nothing to check); unreadable ones: `cannot`.
+	 */
+	sentAt?: (ctx: ExtensionContext, where: string, sha: string, ci: boolean) => true | string | { cannot: string };
 	/** Which of `commands` haven't passed since the last counted edit (none while the edits are verified). */
 	owed?: (commands: string[]) => string[];
 }

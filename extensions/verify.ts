@@ -29,6 +29,7 @@ import { commandMatches, commandsUnder, owedCommands, resolveFastCommands, resol
 import { canonical } from "./lib/repos.ts";
 import { guardScope } from "./lib/scope.ts";
 import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./lib/pr-feedback.ts";
+import { gitlabUnwatched, mrWatchedAfter } from "./lib/ci.ts";
 import { type Modes, resolveModes } from "./lib/modes.ts";
 import { readWatchRecord, watchSettled } from "./lib/pr-watch.ts";
 import { touchedPrs } from "./lib/reviews.ts";
@@ -96,6 +97,8 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 	let fastKey: string | undefined;
 	/** The PR heads without a watcher the agent was last sent back for, this prompt. */
 	let prWatchAsked: string | undefined;
+	/** The repositories whose pipeline this prompt watched (`glab ci status --live`) after its last push there. */
+	let mrWatched: string[] = [];
 
 	const setStatus = (ctx: ExtensionContext) => {
 		if (ctx.hasUI) ctx.ui.setStatus("verify", unverified ? "verify: unverified edits" : undefined);
@@ -120,6 +123,8 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 
 	/** When `passed` covers every fast command, `keyTree`'s content key with them is the fast tier's (checks: "ci"). */
 	const keyFast = (passed: string[], all: string[], ctx: ExtensionContext, keyTree?: Tree) => {
+		// Only checks: ci reads the fast key: elsewhere it would be a second hash of the same tree on every green run.
+		if (sessionModes(ctx).checks !== "ci") return;
 		const { fast } = resolveFastCommands(ctx.cwd, all);
 		if (fast.length === 0 || !fast.every((c) => passed.includes(c)) || !keyTree || gitOff) return;
 		fastKey = contentKey(ctx.cwd, keyTree, fast, { ignore: resolveIgnore(ctx.cwd) });
@@ -167,9 +172,11 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 		if (error || commands.length === 0) return { cannot: "no verification commands can be read here" };
 		return contentAt(ctx, where, sha, commands, verifiedKey, "the checks pass on it: run the run_verification tool");
 	};
-	verifyState.fastAt = (ctx, where, sha) => {
+	verifyState.sentAt = (ctx, where, sha, ci) => {
 		const { commands, error } = resolveVerifyCommands(ctx.cwd);
-		if (error || commands.length === 0) return { cannot: "no verification commands can be read here" };
+		if (error) return { cannot: `the verification commands can't be read (${error})` };
+		if (commands.length === 0) return true;
+		if (!ci) return contentAt(ctx, where, sha, commands, verifiedKey, "the checks pass on it");
 		return contentAt(ctx, where, sha, resolveFastCommands(ctx.cwd, commands).fast, fastKey, "the fast checks pass on it");
 	};
 	verifyState.owed = (commands) => (unverified ? commands.filter((c) => !greenSinceEdit.has(c)) : []);
@@ -338,6 +345,7 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 		workDocsRemindedThisPrompt = false;
 		prTouched = [];
 		prWatchAsked = undefined;
+		mrWatched = [];
 		// A follow-up whose turn never ran (an aborted run) must not skip this prompt's check.
 		followedUp = false;
 	};
@@ -393,7 +401,9 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 			const shell = String(event.input.command ?? "");
 			if (!event.isError) {
 				// The gate checks at most MAX_CHECKED branches; later ones in the prompt aren't kept.
-				for (const t of touchedPrs(shell, ctx.cwd)) {
+				const touched = touchedPrs(shell, ctx.cwd);
+				mrWatched = mrWatchedAfter(shell, ctx.cwd, touched, mrWatched) ?? mrWatched;
+				for (const t of touched) {
 					if (prTouched.length < MAX_CHECKED && !prTouched.some((k) => k.dir === t.dir && k.branch === t.branch)) prTouched.push(t);
 				}
 			}
@@ -522,20 +532,30 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 			reasons.push(found.reason!);
 		} else if (config.enabled && found.hash !== undefined) notes.push(...found.notReady);
 		if (mustWatch) {
+			// Without the feedback gate's notices, facts the watch requirement couldn't collect are still the user's to know.
+			if (!config.enabled) notes.push(...found.errors.map((e) => `PR watch not checked: ${e}`));
 			const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, options.watchRoot), p.head, alive));
-			const key = unwatched.map((p) => `${p.pr}@${p.head}`).sort().join(",");
+			// A GitLab repository with merge request pipelines: the prompt's pushes there need `glab ci status --live` after them.
+			const mrs = gitlabUnwatched(prTouched, mrWatched);
+			const key = [...unwatched.map((p) => `${p.pr}@${p.head}`), ...mrs.map((m) => `mr:${m.dir}@${m.branch ?? ""}`)].sort().join(",");
 			// Once per set of unwatched heads in a prompt: the same set again is a note for the user.
-			if (unwatched.length > 0 && key !== prWatchAsked) {
+			if ((unwatched.length > 0 || mrs.length > 0) && key !== prWatchAsked) {
 				prWatchAsked = key;
-				reasons.push(
-					`PR watch: ${unwatched.map((p) => `PR #${p.pr} (head ${p.head!.slice(0, 7)})`).join(", ")} must be followed until CI${modes.review === "server" ? " and the server review" : ""} report on the head. Run the watch_pr tool (\`pr\`: the number) and end your turn; its event brings you back. Handle it as git-workflow ("After a push") says.`,
-				);
-			} else if (unwatched.length > 0) notes.push(`PR watch: ${unwatched.map((p) => `PR #${p.pr}`).join(", ")} has no watcher on its head.`);
+				if (unwatched.length > 0) {
+					const until = `CI${modes.review === "server" ? " and the server review" : ""} report on the head`;
+					const calls = unwatched.map((p) => `PR #${p.pr} (head ${p.head!.slice(0, 7)}): the watch_pr tool with repo: ${JSON.stringify(relative(ctx.cwd, p.dir) || ".")} and pr: ${p.pr}`).join("; ");
+					reasons.push(`PR watch: these PRs must be followed until ${until}. ${calls}. Call it and end your turn; its event brings you back. Handle it as git-workflow ("After a push") says.`);
+				}
+				if (mrs.length > 0) {
+					const where = mrs.map((m) => `${m.branch ?? "the branch"} in ${relative(ctx.cwd, m.dir) || "."}`).join(", ");
+					reasons.push(`MR watch: the pipeline of ${where} must be followed until it reports. Run \`glab ci status --live\` in that repository (it waits until the pipeline ends) and report its result.`);
+				}
+			} else if (unwatched.length > 0 || mrs.length > 0) notes.push(`PR watch: ${[...unwatched.map((p) => `PR #${p.pr}`), ...mrs.map((m) => `${m.branch ?? "a branch"} in ${relative(ctx.cwd, m.dir) || "."}`)].join(", ")} has no watcher on its head.`);
 		}
 		const text = notes.join("\n");
 		if (text && text !== prFeedbackNoted) {
 			prFeedbackNoted = text;
-			if (ctx.hasUI) for (const n of notes) ctx.ui.notify(n.startsWith("PR watch:") ? n : `PR feedback gate: ${n}`, "warning");
+			if (ctx.hasUI) for (const n of notes) ctx.ui.notify(/^(PR|MR) watch/.test(n) ? n : `PR feedback gate: ${n}`, "warning");
 		}
 		return reasons.length > 0 ? reasons.join("\n\n") : undefined;
 	};

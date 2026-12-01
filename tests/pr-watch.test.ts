@@ -1,11 +1,12 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Item, PrState } from "../extensions/lib/pr-feedback.ts";
 import { decide, eventId, readWatchRecord, watch, watchSettled, writeWatchRecord } from "../extensions/lib/pr-watch.ts";
+import { projectModes } from "../extensions/lib/pr-feedback.ts";
 
 const QUIET = 120_000;
 const item = (id: string): Item => ({ id, kind: "thread", author: "bob", url: `https://x/${id}`, excerpt: "rename this" });
@@ -191,7 +192,7 @@ function pull(parts: { head?: string; state?: string; mergeable?: string; contex
 			: { totalCount: 0, nodes: [] },
 		author: { login: "me" },
 		reviews: parts.reviewedBy
-			? { totalCount: 1, nodes: [{ id: "R1", state: "COMMENTED", body: "", url: "https://x/R1", submittedAt: "2026-12-01T10:00:00Z", author: { login: parts.reviewedBy, __typename: "User" }, commit: { oid: parts.head ?? "aaa111" } }] }
+			? { totalCount: 1, nodes: [{ id: "R1", state: "COMMENTED", body: "", url: "https://x/R1", submittedAt: "2026-12-01T10:00:00Z", authorAssociation: "MEMBER", author: { login: parts.reviewedBy, __typename: "User" }, commit: { oid: parts.head ?? "aaa111" } }] }
 			: { totalCount: 0, nodes: [] },
 		latestOpinionatedReviews: { totalCount: 0, nodes: [] },
 		comments: { totalCount: 0, nodes: [] },
@@ -310,7 +311,7 @@ test("review: server waits for a review by someone other than the PR's author on
 	assert.equal(settled(snap({ ...base, reviews: [] }), SERVER), null, "no review yet");
 	assert.equal(settled(snap({ ...base, reviews: [{ author: "bob", commit: "old999", state: "APPROVED" }] }), SERVER), null, "a review of an older commit");
 	assert.equal(settled(snap({ ...base, reviews: [{ author: "me", commit: "abc123", state: "COMMENTED" }] }), SERVER), null, "the author's own review");
-	assert.equal(settled(snap({ ...base, reviews: [{ author: "bob", commit: "abc123", state: "COMMENTED" }] }), SERVER)?.event, "ready");
+	assert.equal(settled(snap({ ...base, reviews: [{ author: "bob", commit: "abc123", state: "COMMENTED", association: "MEMBER" }] }), SERVER)?.event, "ready");
 	assert.equal(settled(snap({ ...base, reviews: [] }), { checks: "local", review: "local" })?.event, "ready", "review: local doesn't wait");
 	assert.equal(settled(snap({ ...base, reviews: [] }), undefined)?.event, "ready", "no modes: as before");
 });
@@ -349,7 +350,7 @@ test("watch records: written, read back, and settled only for the head they name
 	mkdirSync(join(repo, "sub"));
 	assert.deepEqual(readWatchRecord(join(repo, "sub"), 7, root), { pr: 7, head: "abc123", pid: 4242, at: 1 }, "found from a subfolder of the repository");
 	const alive = (pid: number) => pid === 4242;
-	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: 1 }, "abc123", alive), true, "a live watcher");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: Date.now() }, "abc123", alive), true, "a live watcher");
 	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1 }, "abc123", alive), false, "a dead watcher with no event");
 	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1, event: "ready" }, "abc123", alive), true, "a final event for the head");
 	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 1, at: 1, event: "ready" }, "abc123", alive), false, "an older head");
@@ -379,8 +380,8 @@ test("pr-watch script: reads the gate modes, prints no-review at its timeout, an
 	const repo = mkdtempSync(join(tmpdir(), "watch-script-"));
 	made.push(repo);
 	for (const args of [["init", "-q", "-b", "feat/x"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
-	mkdirSync(join(repo, ".claude"));
-	writeFileSync(join(repo, ".claude", "guard.json"), JSON.stringify({ review: "server" }));
+	mkdirSync(join(repo, ".pi"));
+	writeFileSync(join(repo, ".pi", "guard.json"), JSON.stringify({ review: "server" }));
 	const tmp = mkdtempSync(join(tmpdir(), "watch-tmp-"));
 	made.push(tmp);
 	const script = resolve(import.meta.dirname, "..", "scripts", "pr-watch.ts");
@@ -397,3 +398,90 @@ test("pr-watch script: reads the gate modes, prints no-review at its timeout, an
 	assert.equal(runScript(pull({ head: "aaa111", reviewedBy: "bob" })).event, "ready");
 });
 
+
+// ---- Round 1 fixes (0.45.0) ----
+
+test("review: server counts a member's, collaborator's or bot's review of the head; not a stranger's, a dismissed one or the agent's own", () => {
+	const base = { author: "me", login: "agent", checkRuns: [] };
+	const by = (r: Record<string, unknown>) => settled(snap({ ...base, reviews: [{ author: "bob", commit: "abc123", state: "COMMENTED", association: "MEMBER", bot: false, ...r }] }), SERVER)?.event ?? null;
+	assert.equal(by({}), "ready");
+	assert.equal(by({ state: "APPROVED", association: "OWNER" }), "ready");
+	assert.equal(by({ state: "CHANGES_REQUESTED", association: "COLLABORATOR" }), "ready");
+	assert.equal(by({ association: "NONE" }), null, "a drive-by review on a public repository");
+	assert.equal(by({ association: "CONTRIBUTOR" }), null);
+	assert.equal(by({ association: "NONE", bot: true }), "ready", "a review bot");
+	assert.equal(by({ state: "DISMISSED" }), null);
+	assert.equal(by({ author: "agent" }), null, "the agent's own gh login");
+});
+
+test("watch records: a live watcher counts for any head; a stale or pid-less record doesn't", () => {
+	const now = 10_000_000;
+	const alive = (pid: number) => pid === 4242;
+	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 4242, at: now }, "abc123", alive, now), true, "it follows the PR by number and will see the new head");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: now - 6 * 60_000 }, "abc123", alive, now), false, "not refreshed for over 5 minutes: the pid may be another process now");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 0, at: now }, "abc123", () => true, now), false, "kill(0) succeeds for any process group");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: -1, at: now }, "abc123", () => true, now), false);
+	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 1, at: now, event: "ready" }, "abc123", alive, now), false, "a final event speaks only for its head");
+});
+
+test("watch records: a symlink planted at the temporary name is not followed", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-link-"));
+	made.push(repo);
+	spawnSync("git", ["init", "-q"], { cwd: repo });
+	const root = mkdtempSync(join(tmpdir(), "watch-link-records-"));
+	made.push(root);
+	const victim = join(repo, "victim.txt");
+	writeFileSync(victim, "keep\n");
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, root);
+	const file = readdirSync(root).find((n) => n.endsWith("-7.json"))!;
+	symlinkSync(victim, join(root, `${file}.${process.pid}.tmp`));
+	writeWatchRecord(repo, { pr: 7, head: "def456", pid: 4242, at: 2 }, root);
+	assert.equal(readFileSync(victim, "utf8"), "keep\n");
+	assert.equal(readWatchRecord(repo, 7, root)?.head, "def456");
+});
+
+test("watch: onRecord refreshes the record on every read, not only on a new head", async () => {
+	const heard: number[] = [];
+	const fake = fakeGhSequence([pull({ head: "aaa111" }), pull({ head: "aaa111" }), pull({ head: "aaa111" })]);
+	let clock = 0;
+	await watch({
+		dir: fake.dir, branch: "feat/x", timeoutMs: 90_000, intervalMs: 30_000, quietMs: 3_600_000, gh: fake.gh, config: {},
+		onRecord: (rec) => heard.push(rec.at),
+		now: () => clock,
+		sleep: async (ms) => { clock += ms; },
+	});
+	assert.ok(heard.length >= 3, `heard ${heard.length} times`);
+});
+
+test("projectModes: the edition's own file in the repository's main checkout; never a parent folder's", () => {
+	const ws = mkdtempSync(join(tmpdir(), "modes-ws-"));
+	made.push(ws);
+	mkdirSync(join(ws, ".claude"));
+	writeFileSync(join(ws, ".claude", "guard.json"), JSON.stringify({ review: "server" }));
+	const repo = join(ws, "a");
+	mkdirSync(repo);
+	for (const args of [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	assert.equal(projectModes(repo, ".claude").review, "local", "the parent folder's file is the session's business: it passes the modes");
+	mkdirSync(join(repo, ".claude"));
+	mkdirSync(join(repo, ".pi"));
+	writeFileSync(join(repo, ".claude", "guard.json"), JSON.stringify({ checks: "ci" }));
+	writeFileSync(join(repo, ".pi", "guard.json"), JSON.stringify({ review: "server" }));
+	assert.deepEqual([projectModes(repo, ".claude").checks, projectModes(repo, ".claude").review], ["ci", "local"]);
+	assert.deepEqual([projectModes(repo, ".pi").checks, projectModes(repo, ".pi").review], ["local", "server"]);
+	spawnSync("git", ["worktree", "add", "-q", join(repo, ".worktrees", "b"), "-b", "b"], { cwd: repo });
+	assert.equal(projectModes(join(repo, ".worktrees", "b"), ".claude").checks, "ci", "a worktree reads its main checkout's file");
+});
+
+test("pr-watch script: --checks, --review and --review-check override the project's file", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-modes-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "feat/x"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	mkdirSync(join(repo, ".pi"));
+	writeFileSync(join(repo, ".pi", "guard.json"), JSON.stringify({ review: "server" }));
+	const tmp = mkdtempSync(join(tmpdir(), "watch-modes-tmp-"));
+	made.push(tmp);
+	const script = resolve(import.meta.dirname, "..", "scripts", "pr-watch.ts");
+	const fake = fakeGhSequence([pull({ head: "aaa111" })]);
+	const r = spawnSync(process.execPath, [script, "--repo", repo, "--pr", "48", "--timeout", "0.3", "--interval", "0.05", "--quiet", "0.001", "--checks", "local", "--review", "local"], { encoding: "utf8", env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, TMPDIR: tmp } });
+	assert.equal((JSON.parse(r.stdout) as { event: string }).event, "ready", "the session's review: local, not the file's server");
+});

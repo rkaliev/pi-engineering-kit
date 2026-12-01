@@ -482,14 +482,14 @@ test("the PR's author, its reviews with their commit, and the head's check runs 
 		...PR_NODE,
 		author: { login: "me" },
 		commits: { nodes: [{ commit: { oid: "abc123", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: contexts } } } }] },
-		reviews: { totalCount: 1, nodes: [{ id: "R1", state: "COMMENTED", body: "", url: "https://x/R1", submittedAt: "2026-12-01T10:00:00Z", author: { login: "reviewer-bot", __typename: "Bot" }, commit: { oid: "abc123" } }] },
+		reviews: { totalCount: 1, nodes: [{ id: "R1", state: "COMMENTED", body: "", url: "https://x/R1", submittedAt: "2026-12-01T10:00:00Z", authorAssociation: "NONE", author: { login: "reviewer-bot", __typename: "Bot" }, commit: { oid: "abc123" } }] },
 	};
 	const fake = fakeGh({ data: { viewer: { login: "me" }, repository: { pullRequest: node } } });
 	const s = collectPrState({ dir: fake.dir, number: 48, deadlineMs: 30_000, gh: fake.gh });
 	assert.equal(s.author, "me");
-	assert.deepEqual(s.reviews, [{ author: "reviewer-bot", commit: "abc123", state: "COMMENTED" }]);
+	assert.deepEqual(s.reviews, [{ author: "reviewer-bot", commit: "abc123", state: "COMMENTED", association: "NONE", bot: true }]);
 	assert.deepEqual(s.checkRuns, [{ name: "AI review", conclusion: "SUCCESS" }, { name: "ci/x", conclusion: "SUCCESS" }]);
 	assert.match(PR_QUERY, /number url state mergeable isCrossRepository headRepositoryOwner \{ login \} author \{ login \}/);
-	assert.match(PR_QUERY, /reviews\(last: 100\) \{ totalCount nodes \{ id state body url submittedAt commit \{ oid \}/);
+	assert.match(PR_QUERY, /reviews\(last: 100\) \{ totalCount nodes \{ id state body url submittedAt authorAssociation commit \{ oid \}/);
 });
 

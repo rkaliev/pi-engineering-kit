@@ -4,8 +4,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { collectPrState, type FeedbackConfig, type Item, type PrState } from "./pr-feedback.ts";
@@ -42,14 +42,29 @@ function recordFile(repoDir: string, pr: number, root?: string): string | undefi
 	return join(root ?? join(tmpdir(), "eng-kit", "pr-watch"), `${key}-${pr}.json`);
 }
 
+/**
+ * Whether `dir` is a real folder this user owns. Another local user could plant records, or links, in a shared temp
+ * folder: only our own count (as the review and run stores do).
+ */
+function ownDir(dir: string): boolean {
+	try {
+		const st = lstatSync(dir);
+		return st.isDirectory() && (typeof process.getuid !== "function" || st.uid === process.getuid());
+	} catch {
+		return false;
+	}
+}
+
 /** Writes the record (best effort: a watcher never fails for it). */
 export function writeWatchRecord(repoDir: string, rec: WatchRecord, root?: string): void {
 	const file = recordFile(repoDir, rec.pr, root);
 	if (file === undefined) return;
 	try {
 		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-		const tmp = `${file}.${process.pid}.tmp`;
-		writeFileSync(tmp, JSON.stringify(rec));
+		if (!ownDir(dirname(file))) return;
+		// A fresh name, created only if absent: a link planted at a predictable name is never written through.
+		const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+		writeFileSync(tmp, JSON.stringify(rec), { flag: "wx", mode: 0o600 });
 		renameSync(tmp, file);
 	} catch {
 		// no record: the Stop requirement asks for a watcher again, which errs toward waiting
@@ -58,7 +73,7 @@ export function writeWatchRecord(repoDir: string, rec: WatchRecord, root?: strin
 
 export function readWatchRecord(repoDir: string, pr: number, root?: string): WatchRecord | undefined {
 	const file = recordFile(repoDir, pr, root);
-	if (file === undefined) return undefined;
+	if (file === undefined || !ownDir(dirname(file))) return undefined;
 	try {
 		const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<WatchRecord>;
 		if (typeof raw.pr !== "number" || typeof raw.head !== "string" || typeof raw.pid !== "number" || typeof raw.at !== "number") return undefined;
@@ -68,15 +83,33 @@ export function readWatchRecord(repoDir: string, pr: number, root?: string): Wat
 	}
 }
 
-/** Whether a watcher speaks for `head`: one still running (its pid alive, no event yet), or one that gave a final event for it. */
-export function watchSettled(rec: WatchRecord | undefined, head: string, alive: (pid: number) => boolean): boolean {
-	if (rec === undefined || rec.head !== head) return false;
-	return rec.event === undefined ? alive(rec.pid) : TERMINAL.has(rec.event);
+/** A running watcher refreshes its record on every read of the PR; one not refreshed for this long has stopped. */
+export const RECORD_STALE_MS = 5 * 60_000;
+
+/**
+ * Whether a watcher speaks for `head`: one still running (no event yet, a real pid that is alive and a record refreshed
+ * within `RECORD_STALE_MS`), whatever head it last saw, since it follows the PR by number; or one that gave a final
+ * event for `head` itself.
+ */
+export function watchSettled(rec: WatchRecord | undefined, head: string, alive: (pid: number) => boolean, now = Date.now()): boolean {
+	if (rec === undefined) return false;
+	if (rec.event !== undefined) return rec.head === head && TERMINAL.has(rec.event);
+	return Number.isInteger(rec.pid) && rec.pid > 0 && now - rec.at <= RECORD_STALE_MS && alive(rec.pid);
 }
 
-/** A review of the head by someone other than the PR's author, or a successful check named `reviewCheck` on it. */
+/** Review states that are a reviewer's word on the commit (not PENDING, not DISMISSED). */
+const REVIEWED = new Set(["APPROVED", "CHANGES_REQUESTED", "COMMENTED"]);
+/** Who may give the server review: the repository's people, or a bot (user decision 2026-12-01). */
+const REVIEWERS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+/**
+ * The server review: a review of the head by a repository owner, member or collaborator, or by a bot, who is neither
+ * the PR's author nor the agent's own `gh` login; or a successful check named `reviewCheck` on the head.
+ */
 function serverReviewed(state: PrState, reviewCheck?: string): boolean {
-	const review = (state.reviews ?? []).some((r) => r.commit === state.head && r.author !== null && r.author !== state.author && r.state !== "PENDING");
+	const review = (state.reviews ?? []).some(
+		(r) => r.commit === state.head && r.author !== null && r.author !== state.author && r.author !== state.login && REVIEWED.has(r.state) && (r.bot === true || REVIEWERS.has(r.association ?? "")),
+	);
 	const check = reviewCheck !== undefined && (state.checkRuns ?? []).some((c) => c.name === reviewCheck && c.conclusion === "SUCCESS");
 	return review || check;
 }
@@ -198,7 +231,7 @@ export async function watch(opts: {
 	modes?: WatchModes;
 	/** Whether the kit reviewer said Yes on a head (`checks: "ci"` with `review: "local"` asks it for each head). */
 	yesFor?: (head: string | null) => boolean;
-	/** Hears the head being watched, once per head, for the watch record. */
+	/** Hears the head being watched on every read of the PR, for the watch record. */
 	onRecord?: (rec: WatchRecord) => void;
 	now?: () => number;
 	sleep?: (ms: number) => Promise<void>;
@@ -230,8 +263,9 @@ export async function watch(opts: {
 			if (state.head !== head) {
 				head = state.head;
 				headSeenAt = now();
-				if (head !== null && opts.onRecord) opts.onRecord({ pr: state.pr ?? number ?? 0, head, pid: process.pid, at: now() });
 			}
+			// Refreshed on every read: a record that stops being refreshed is a watcher that stopped.
+			if (head !== null && opts.onRecord) opts.onRecord({ pr: state.pr ?? number ?? 0, head, pid: process.pid, at: now() });
 			const asksYes = opts.modes?.checks === "ci" && opts.modes.review === "local" && opts.yesFor !== undefined;
 			const modes = asksYes ? { ...opts.modes!, yesOnHead: opts.yesFor!(state.head) } : opts.modes;
 			const found = decide(state, { acked, headSeenAt, now: now(), quietMs: opts.quietMs, modes });

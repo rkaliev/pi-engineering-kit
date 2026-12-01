@@ -62,7 +62,8 @@ export interface ReviewGateOptions {
 	/** In a workspace: the repository folder holding a folder, so a checkout nested in another repository is told apart. */
 	repoOf?: (dir: string) => string | undefined;
 	/** Whether the session's checks passed on content equal to `sha` (a clean tree there): a Yes carries over only then. */
-	verifiedAt?: VerifiedAt;	/** A new PR and a push to a PR branch need no Yes (`review: "server"`, or `checks: "ci"` where CI runs on the PR). */
+	verifiedAt?: VerifiedAt;
+	/** A new PR and a push to a PR branch need no Yes (`review: "server"`, or `checks: "ci"` where CI runs on the PR). */
 	prWithoutYes?: boolean;
 }
 
@@ -567,42 +568,84 @@ function launchesWaiver(text: string, depth: number): boolean {
 	return false;
 }
 
+/** What the sent-commit gate weighs: which checks must have passed on the commit sent, and how to say it. */
+export interface SentCommitOptions {
+	/** Whether those checks passed on a commit: `true`, what must happen first, or `cannot` (the gate then asks why). */
+	fastAt: VerifiedAt;
+	/** How to run them, as a phrase (see `DispatchState`). */
+	verifyLine: string;
+	/** The reason's first word: "Fast checks" (`checks: "ci"`, the default) or "Checks" (`review: "server"` alone). */
+	label?: string;
+	/** What follows the reason; default " CI runs the rest." */
+	rest?: string;
+	/** The verification commands, which may run before the push in the same command, as read-only steps may. */
+	verify?: string[];
+	powershell?: boolean;
+}
+
 /**
- * Under `checks: "ci"`: a push or a new PR/MR is refused unless the fast checks passed on the commit it sends (`fastAt`).
- * `verifyLine` says how to run them, as a phrase (see `DispatchState`).
+ * Under the gate modes: a push or a new PR/MR is refused unless the checks passed on the commit it sends (`fastAt`).
+ * A commit, switch or other ref move before the push in the same command hides which commit it sends: the push must
+ * run on its own. A source that doesn't resolve is refused, and a check that can't be made asks, naming why.
  */
-export function checkFastLanding(command: string, cwd: string, projectDir: string, options: { fastAt: VerifiedAt; verifyLine: string; powershell?: boolean }): GuardDecision | undefined {
+export function checkFastLanding(command: string, cwd: string, options: SentCommitOptions): GuardDecision | undefined {
 	return judgeReadings(command, (text) => fastGate(text, cwd, options));
 }
 
-function fastGate(command: string, cwd: string, options: { fastAt: VerifiedAt; verifyLine: string }): GuardDecision | undefined {
+function fastGate(command: string, cwd: string, options: SentCommitOptions): GuardDecision | undefined {
+	const label = options.label ?? "Fast checks";
+	const rest = options.rest ?? " CI runs the rest.";
 	const shell = new Subshells(cwd, command);
+	let unsafeBefore = false;
 	for (const { raw, alone, before } of segmentsOf(tokenize(stripRedirects(command)))) {
 		shell.enter(raw, before);
 		const tokens = raw.map((t) => t.replace(/^\(+|\)+$/g, "")).filter(Boolean);
+		const several = tokens.some((t) => OPERATOR_WORD.test(t) || BARE_OPERATORS.has(t.replaceAll("\0", "")));
 		const found = allLandings(tokens);
 		if (found.every((l) => l.kind === "commit")) {
-			shell.move(raw, alone, before);
+			if (found.length > 0 || several || (shell.move(raw, alone, before) !== "plain" && !isSafe(tokens, options.verify ?? [], tokens, options.powershell))) unsafeBefore = true;
 			continue;
 		}
 		const dir = shell.dir;
 		for (const l of found) {
+			if (l.kind === "commit") {
+				unsafeBefore = true;
+				continue;
+			}
 			// A merge is the review gate's; a push that deletes a branch sends no commit.
-			if (l.kind === "commit" || l.kind === "merge" || (l.kind === "pr" && l.merge)) continue;
+			if (l.kind === "merge" || (l.kind === "pr" && l.merge)) continue;
 			if (l.kind === "push" && tokens.some((t) => t === "--delete" || t === "-d")) continue;
+			if (unsafeBefore || several) {
+				return { action: "block", reason: `${label}: this command commits or moves a ref before it pushes, so the guard can't tell which commit it sends. Run the push as its own command.` };
+			}
 			const where = dir === undefined ? undefined : "dir" in l && l.dir ? follow(dir, l.dir) : dir;
-			if (where === undefined) return { action: "block", reason: "Fast checks: can't tell which checkout this command pushes from. Run it from the checkout itself." };
+			if (where === undefined) return { action: "block", reason: `${label}: can't tell which checkout this command pushes from. Run it from the checkout itself.` };
 			for (const source of sentRefs(l)) {
 				const sha = git(where, ["rev-parse", "--verify", "--quiet", `${source}^{commit}`]);
-				// A ref git can't resolve fails the push itself.
-				if (!sha) continue;
+				if (!sha) {
+					return { action: "block", reason: `${label}: can't resolve ${source} to a commit here (a fork's \`owner:branch\`, or a branch this command makes), so the guard can't check what it sends. Push the branch from its own checkout, as its own command.` };
+				}
 				const verified = options.fastAt(where, sha);
-				if (verified === true || typeof verified === "object") continue;
-				return { action: "block", reason: `Fast checks: ${short(sha)} goes to the remote once ${verified}: run ${options.verifyLine}, then push again. CI runs the rest.` };
+				if (verified === true) continue;
+				if (typeof verified === "object") return { action: "confirm", reason: `${label}: can't check ${short(sha)} before it goes to the remote: ${verified.cannot}.` };
+				return { action: "block", reason: `${label}: ${short(sha)} goes to the remote once ${verified}: run ${options.verifyLine}, then push again.${differs(where, sha)}${rest}` };
 			}
 		}
 	}
 	return undefined;
+}
+
+/** Why running the checks may not clear the gate: they key the working tree, which isn't that commit. */
+function differs(where: string, sha: string): string {
+	const head = git(where, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+	if (head !== sha) return ` The checks run on the working tree, which holds ${head ? short(head) : "no commit"}, not ${short(sha)}: check it out first.`;
+	const listed = (gitRaw(where, ["status", "--porcelain", "--untracked-files=all"]) ?? "")
+		.split("\n")
+		.map((l) => l.slice(3).trim())
+		.filter(Boolean);
+	if (listed.length === 0) return "";
+	const shown = listed.slice(0, 5).join(", ") + (listed.length > 5 ? `, and ${listed.length - 5} more` : "");
+	return ` The working tree differs from that commit (${shown}), and the checks key the working tree: commit, stash or ignore those first.`;
 }
 
 /** The refs whose commits a push or a new PR sends: each refspec's source (HEAD without one), or the PR's head branch. */

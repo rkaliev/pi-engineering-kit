@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { resolveModes, type Modes } from "./modes.ts";
 
 export type ItemKind = "thread" | "review" | "comment" | "changes-requested";
@@ -42,21 +42,17 @@ interface Comment {
 }
 
 /**
- * `prFeedback` of the repository holding `dir`, from its `.claude/guard.json`, else `.pi/guard.json`; `{}` when
- * neither exists or the file can't be read.
+ * The gate modes of a watcher run by hand: the edition's guard config (`folder`: `.claude` or `.pi`) in the main checkout
+ * of the repository holding `dir` (a worktree reads its main checkout's). The session's hooks pass their own modes to
+ * the watcher instead, since a session folder's config may be elsewhere (a folder of repositories).
  */
-/**
- * The gate modes for a repository's watcher: the guard config of the folder of repositories it sits in, if that folder
- * has one (modes are the session folder's), else the repository's own (`.claude/guard.json`, else `.pi/guard.json`).
- */
-export function projectModes(dir: string): Modes {
+export function projectModes(dir: string, folder: ".claude" | ".pi"): Modes {
+	const common = spawnSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" });
 	const top = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
-	const root = top.status === 0 ? top.stdout.trim() : dir;
-	const parent = dirname(root);
-	const parentIsRepo = spawnSync("git", ["-C", parent, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).status === 0;
-	const files = (folder: string) => [join(folder, ".claude", "guard.json"), join(folder, ".pi", "guard.json")].filter((f) => existsSync(f));
-	const file = (!parentIsRepo && parent !== root ? files(parent)[0] : undefined) ?? files(root)[0];
-	if (file === undefined) return resolveModes({});
+	const gitDir = common.status === 0 ? common.stdout.trim() : undefined;
+	const root = gitDir !== undefined && basename(gitDir) === ".git" ? dirname(gitDir) : top.status === 0 ? top.stdout.trim() : dir;
+	const file = join(root, folder, "guard.json");
+	if (!existsSync(file)) return resolveModes({});
 	try {
 		const config = JSON.parse(readFileSync(file, "utf8")) as unknown;
 		return resolveModes(config && typeof config === "object" ? (config as Record<string, unknown>) : {});
@@ -65,6 +61,10 @@ export function projectModes(dir: string): Modes {
 	}
 }
 
+/**
+ * `prFeedback` of the repository holding `dir`, from its `.claude/guard.json`, else `.pi/guard.json`; `{}` when
+ * neither exists or the file can't be read.
+ */
 export function projectFeedbackConfig(dir: string): FeedbackConfig {
 	const top = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
 	const root = top.status === 0 ? top.stdout.trim() : dir;
@@ -94,7 +94,7 @@ export interface PrData {
 	author?: { login: string } | null;
 	commits?: Connection<{ commit: { oid: string; statusCheckRollup?: { state: string; contexts?: Connection<{ __typename?: string; name?: string; conclusion?: string | null; context?: string; state?: string }> } | null } }>;
 	reviewThreads: Connection<{ id: string; isResolved: boolean; path?: string | null; line?: number | null; comments: Connection<Comment> }>;
-	reviews: Connection<{ id: string; author: Author | null; body: string; state: string; url: string; submittedAt: string | null; commit?: { oid: string } | null }>;
+	reviews: Connection<{ id: string; author: Author | null; body: string; state: string; url: string; submittedAt: string | null; authorAssociation?: string; commit?: { oid: string } | null }>;
 	latestOpinionatedReviews: Connection<{ id: string; author: Author | null; state: string; url: string }>;
 	comments: Connection<Comment>;
 }
@@ -223,8 +223,8 @@ export interface PrState {
 	github: boolean;
 	/** The PR's author (the PR watcher's server review must come from someone else). */
 	author?: string | null;
-	/** The PR's submitted reviews, with the commit each one reviewed. */
-	reviews?: Array<{ author: string | null; commit: string | null; state: string }>;
+	/** The PR's submitted reviews, with the commit each one reviewed and who wrote it (GitHub's author association, a bot). */
+	reviews?: Array<{ author: string | null; commit: string | null; state: string; association?: string | null; bot?: boolean }>;
 	/** The head's checks by name (a check run's conclusion, a status's state). */
 	checkRuns?: Array<{ name: string; conclusion: string | null }>;
 }
@@ -254,7 +254,7 @@ export const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
         __typename ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }
       reviewThreads(last: 100) { totalCount nodes { id isResolved path line
         comments(last: 1) { totalCount nodes { id body url createdAt ${AUTHOR} } } } }
-      reviews(last: 100) { totalCount nodes { id state body url submittedAt commit { oid } ${AUTHOR} } }
+      reviews(last: 100) { totalCount nodes { id state body url submittedAt authorAssociation commit { oid } ${AUTHOR} } }
       latestOpinionatedReviews(first: 100) { totalCount nodes { id state url ${AUTHOR} } }
       comments(last: 100) { totalCount nodes { id body url createdAt ${AUTHOR} } }
     }
@@ -389,7 +389,7 @@ export function collectPrState(opts: { dir: string; branch?: string; number?: nu
 		error: null,
 		github: true,
 		author: node.author?.login ?? null,
-		reviews: node.reviews.nodes.map((r) => ({ author: r.author?.login ?? null, commit: r.commit?.oid ?? null, state: r.state })),
+		reviews: node.reviews.nodes.map((r) => ({ author: r.author?.login ?? null, commit: r.commit?.oid ?? null, state: r.state, association: r.authorAssociation ?? null, bot: r.author?.__typename === "Bot" })),
 		checkRuns: contexts.map((c) => ({ name: c.name ?? c.context ?? "unnamed check", conclusion: c.conclusion ?? c.state ?? null })),
 	};
 }
