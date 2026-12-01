@@ -184,8 +184,8 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 **Files:** Modify `lib/ci.ts` (shared: `prTriggered(cwd: string): string[]`), `lib/init.ts` (Claude) and `extensions/lib/init.ts` (pi) · Test `tests/init.test.ts` (both), `tests/ci.test.ts` if present else `tests/init.test.ts`
 **Interfaces:** Consumes Task 1 `fastCandidates`
 
-- [ ] Write failing tests: `prTriggered` finds `.github/workflows/ci.yml` with `on: pull_request` (also `on: [push, pull_request]`, `pull_request_target`, and the mapping form), `.gitlab-ci.yml` with `merge_request_event`; ignores a workflow with only `push`. `planInit` on a project with such CI and package scripts `test`, `lint`, `typecheck`: the guard.json item proposes `"checks": "ci"` (no `review`), the verify.json item proposes `"fast": ["npm run lint", "npm run typecheck"]`, and the plan text says how to enable `review: server`; without PR-triggered CI → neither key; an existing guard.json with `checks` → left as is
-- [ ] Run → FAIL; implement; run → PASS in both; `cmp ci.ts`; commit `feat(init): propose checks: ci and a fast list when CI runs on PRs`
+- [x] Write failing tests: `prTriggered` finds `.github/workflows/ci.yml` with `on: pull_request` (also `on: [push, pull_request]`, `pull_request_target`, and the mapping form), `.gitlab-ci.yml` with `merge_request_event`; ignores a workflow with only `push`. `planInit` on a project with such CI and package scripts `test`, `lint`, `typecheck`: the guard.json item proposes `"checks": "ci"` (no `review`), the verify.json item proposes `"fast": ["npm run lint", "npm run typecheck"]`, and the plan text says how to enable `review: server`; without PR-triggered CI → neither key; an existing guard.json with `checks` → left as is
+- [x] Run → FAIL; implement; run → PASS in both; `cmp ci.ts`; commit `feat(init): propose checks: ci and a fast list when CI runs on PRs`
 
 ### Task 9: skills
 
@@ -227,3 +227,6 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 - Ruling: a passing check while the edits are verified still keys the fast tier in pi (`keyFast` beside `markGreen`), as Claude does in `creditCall` — a push right after a lint run passes.
 - Note: in pi the no-commands notice is a UI note once per session (`fastNoted`), the fast gate is a confirm (blocked without a UI), and the watch requirement names the watch_pr tool.
 - Task 7: complete (pi a832d84..0063a27, eng-kit 153b005..ef679fa; 7 new pi tests and the shared phrase assertion seen failing first; kit verify from the workspace root: typecheck and test of src, src_claude, src_jig → PASS)
+- Ruling: kit-init leaves an existing guard.json or verify.json as it is (it never rewrites them; only settings.json is merged) and names the key to add in the plan line instead — cost if wrong: the user adds one line by hand.
+- Ruling: the proposed `fast` list keeps the verification commands' order (`npm run typecheck`, `npm run lint`), as `resolveFast` does, not the order the plan step wrote; it is omitted when the candidates are all or none of the commands (every command then counts as fast anyway).
+- Task 8: complete (eng-kit 57ab4a8..dd8aaf2, pi 25cd385..a692e2e; the two new init tests seen failing first against a `prTriggered` stub in both; init tests 22/22 Claude, 19/19 pi; kit verify from the workspace root → PASS)
