@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.44.0
+
+- **One review per branch, on verified code.** executing-plans no longer sends a `reviewer` after each plan task in subagent-per-task mode: the whole branch is reviewed once at Finish. The guard blocks a `subagent` call that starts a `reviewer` (single, `tasks` or `chain`) while edits are unverified, naming the checks, instead of recording an `Inconclusive` after the run.
+- **Two rounds, then you decide.** Before a third review round on a branch with two rounds since its last `Yes`, the guard asks you (blocked without a UI; each reviewed commit counts once per prompt, so parallel reviewers are one round). requesting-code-review and receiving-code-review stop after round 2 and offer: ship as is, fix without another round, or another round.
+- **`/waive-review`** records `Waived` for the current HEAD (in a folder of repositories, for each repository whose HEAD is ahead of its remote base), and that exact commit lands like one with a `Yes`. Only you can run the command; a reviewer's report never records it. `"reviewGate": false` still turns the whole gate off, the new checks included.
+- **A `Yes` survives a conflict-free rebase.** When no verdict covers the commit being landed, the gate compares the branch's own change (its diff from the merge-base without line numbers, with context lines, hunk headings and binary blob ids) with the newest five `Yes` records not yet on the base. A match carries over once the checks passed with HEAD at that commit and a clean tree, recorded with a report that names the reviewed commit; until then the landing asks, naming the checks. A rebase with conflicts, an amend or a rename still needs a review.
+
 ## 0.43.0
 
 - **Debugging starts from a control run on the base commit.** systematic-debugging now has the agent run a failing test, build or job on the branch's base commit (`git merge-base HEAD <base>`) before changing anything, and says that only `git log <base>..HEAD` is the branch's own work. A failure that is there too is inherited: it is reported with that run as evidence, never fixed by adjusting the assertion, and fixed only at a proven cause in its own commit. A new reference, `failure-evidence.md`, covers choosing a control, signal versus noise, a hypotheses × facts matrix, what to do when no hypothesis fits, and gathering facts from the cheapest source first.
