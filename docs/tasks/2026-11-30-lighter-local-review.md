@@ -183,10 +183,10 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 
 **Files:** the docs listed in Post-implementation (both editions) · `package.json`, `.claude-plugin/plugin.json`, pi install pins · `CHANGELOG.md` · Test `tests/release.test.ts` (both)
 
-- [ ] Bump to 0.44.0 and run `node --test tests/release.test.ts` → expect FAIL until CHANGELOG and pins match
-- [ ] Update CHANGELOG 0.44.0 and every doc in Post-implementation; write the FRAMEWORK-SOURCES section (workspace, separate call, absolute path)
-- [ ] Run `npm test`, `npm run typecheck` (and `npm run validate` in Claude) → PASS
-- [ ] Commit `docs: describe the lighter local review` and `chore(release): 0.44.0`
+- [x] Bump to 0.44.0 and run `node --test tests/release.test.ts` → expect FAIL until CHANGELOG and pins match
+- [x] Update CHANGELOG 0.44.0 and every doc in Post-implementation; write the FRAMEWORK-SOURCES section (workspace, separate call, absolute path)
+- [x] Run `npm test`, `npm run typecheck` (and `npm run validate` in Claude) → PASS
+- [x] Commit `docs: describe the lighter local review` and `chore(release): 0.44.0`
 
 ## Progress
 
@@ -212,3 +212,5 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Ruling: the three skills were at their 800-word budget; the additions were paid for by condensing the Review gate paragraph of requesting-code-review, whose detail moved into `references/review-gate.md`.
 - Ruling: eval `review-once-per-branch` not added. A run of the case on the main-branch kit (1 run, with-kit arm, `--keep-temp`, ~$1.43 for both diagnostic runs) showed the container sandbox makes Bash read-only (`git commit`, `sed -i`, `touch` fail), so the agent stops before Task 1 and neither kit reaches the reviewer decision; on macOS the sandbox can't run git. Criterion 1 rests on the text test; the case waits for a writable Bash sandbox (Follow-up). The two eval steps stay unticked.
 - Task 6: complete except the eval steps (pi 99bc302..9c3a6ce; lint-skills both editions → pass; verify --only typecheck and test of both editions → PASS)
+- Note: the release check (`node .github/release.ts check`) failed with "CHANGELOG.md has no \"## 0.44.0\" section" after the version bump and passes after the entry. Skill counts (36; 7 entry points) and the entry-point lists were updated with the docs. FRAMEWORK-SOURCES §11.58 written in the workspace.
+- Task 7: complete (pi 5587c36..1cfc6bb; release check → ok 0.44.0; verify --only typecheck and test of both editions → PASS; validate → passed)
