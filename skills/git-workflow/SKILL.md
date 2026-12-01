@@ -33,20 +33,19 @@ Branch names follow the repo convention. Default: `<type>/<short-kebab-descripti
 
 1. Run verification-before-completion on the final state. Don't offer options while tests are red. The task file is already deleted (executing-plans, Finish); the guard refuses a PR or a merge into the base while it exists.
 2. Determine the base branch (`git merge-base HEAD main`, or ask).
-3. After a `Yes` on HEAD, do option 2 without asking, unless the user asked for another. The other options wait for the user's choice:
+3. After a `Yes` on HEAD, or under `checks: ci` or `review: server` (guard.json) once the checks pass on it (under `checks: ci`, the fast ones), do option 2 without asking, unless the user asked for another. The other options wait for the user's choice:
    1. **Merge locally** into the base branch with `--ff-only` after the rebase, so the reviewed commit lands as it is (if the base moved, rebase first), re-run the tests on the merged result, delete the branch.
-   2. **Push and open a PR** (the default). One concern per PR; if the diff is far over about 1000 meaningful lines, suggest splitting it.
-      The PR body: one or two sentences on what changed and why; at most seven bullets for the decisions a reviewer needs; `Out of scope:` bullets for what was deliberately left out; how it was verified (the commands run, and how each new test was seen failing first, as test-standard defines it); risks and rollback; screenshots for UI; a link to the task file at the last commit that had it (`blob/<sha>/docs/tasks/…`), and the issue it closes (`Closes …`) last.
+   2. **Push and open a PR** (the default). One concern per PR; if the diff is far over about 1000 meaningful lines, suggest splitting it. Write the body as [references/pr-body.md](references/pr-body.md) says.
    3. **Keep the branch** as is for later.
    4. **Discard.** Require the user to type `discard`. Show what will be lost (commits, files) first.
 4. Remove only worktrees you created, and only after merge or discard. Never delete a worktree or branch with unpushed work that you didn't create.
 
-Push the work branch and open the PR yourself once the review covers HEAD; merging, keeping, discarding, pushing to the base and rewriting pushed history stay the user's choice.
+Push the work branch and open the PR yourself at that point (step 3); merging, keeping, discarding, pushing to the base and rewriting pushed history stay the user's choice.
 
 ## After a push
 
-When the user wants CI followed:
-- GitHub: call `watch_pr`, then end the turn; its event wakes you ([references/pr-watch.md](references/pr-watch.md)). Elsewhere: `glab ci status --live`, in the background. Never a polling loop.
+When the user wants CI followed, and always under `checks: ci` or `review: server` (the kit sends you back until a watcher follows the PR):
+- GitHub: call `watch_pr`, then end the turn; its event wakes you ([references/pr-watch.md](references/pr-watch.md)). On `review-due`, review that head (requesting-code-review), then relaunch. Elsewhere: `glab ci status --live`, in the background. Never a polling loop.
 - Every required check counts, not only the ones you ran locally; an empty or partial list on the current head is no result yet.
 - A failing check gets a root cause first (systematic-debugging), then a fix, commit and push. At most two attempts per check; then stop and ask. Each fix pushed to an open PR moves its head past the reviewed commit: run requesting-code-review on the new head before you call the PR ready.
 - Review feedback goes through receiving-code-review; don't keep pushing around it.

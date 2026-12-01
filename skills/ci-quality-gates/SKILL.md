@@ -49,7 +49,7 @@ For a team repository, offer two more, also only on the user's yes:
 
 ## Keeping it in sync
 
-- When a verification command is added or changed, change the CI in the same commit.
+- When a verification command is added or changed, change the CI in the same commit. Under `checks: ci` (guard.json) a push needs only verify.json's `fast` checks: CI is the only full run.
 - The kit-init check reports CI that doesn't run every verification command or lacks the working-docs job; fix the CI rather than dropping the check locally.
 - A change to the CI itself is reviewed like code: it may not remove a check or weaken one (review checklist).
 - A review comment made for the third time is a rule that isn't written down yet: propose a lint rule or a check for it.
