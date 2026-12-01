@@ -65,8 +65,12 @@ export interface ReviewGateOptions {
 	verifiedAt?: VerifiedAt;
 }
 
-/** `true` when the checks passed on exactly `sha`'s content, else what is missing, as "<what must happen>" ("the checks pass on it: run …"). */
-export type VerifiedAt = (where: string, sha: string) => true | string;
+/**
+ * `true` when the checks passed on exactly `sha`'s content; else what must happen first, as "<what must happen>" ("the
+ * checks pass on it: run …"); or `{ cannot }` when nothing a run can do here would prove it (no checks, no fingerprint),
+ * so the landing gets the ordinary review reason.
+ */
+export type VerifiedAt = (where: string, sha: string) => true | string | { cannot: string };
 
 const WAIVED_REPORT = "Waived by the user with the waive-review command: no reviewer ran for this commit, and its landing asks the user.";
 const RANK: Record<Verdict, number> = { Yes: 0, Waived: 0, "With fixes": 1, Inconclusive: 2, No: 3 };
@@ -521,18 +525,43 @@ export function branchRounds(where: string, projectDir: string, root?: string): 
 
 /**
  * A waiver is the user's word: a shell call that starts Claude Code or pi with the waive-review command (a nested
- * session whose prompt hook would record it) is refused, in every reading of the command.
+ * session whose prompt hook would record it) is refused, in every reading of the command. Only the program a segment
+ * runs counts (after `NAME=value` and wrappers such as `env` or `npx`), and only the script of `sh -c`/`bash -c` or
+ * `eval` is read again, so a commit message or a grep that names them passes.
  */
 export function checkWaiverLaunch(command: string): GuardDecision | undefined {
-	return judgeReadings(command, (text) => (launchesWaiver(text, 0) ? { action: "block", reason: "Only the user waives a review: they type waive-review as their own prompt. Ask them instead of starting a session with it." } : undefined));
+	const reason = "Only the user waives a review: they type the waive-review command (`/eng-kit:waive-review` in Claude Code, `/waive-review` in pi or a project install) as their own prompt. Ask them; don't start a session with it.";
+	return judgeReadings(command, (text) => (launchesWaiver(text, 0) ? { action: "block", reason } : undefined));
 }
 
-/** Whether `text` starts claude or pi with waive-review; a word with blanks (`sh -c "…"`) is read as a command too, a few levels deep. */
+const LAUNCH_WRAPPERS = new Set(["env", "npx", "bunx", "pnpx", "exec", "command", "nohup", "time", "timeout", "sudo", "nice"]);
+const LAUNCH_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+
+/** Whether `text` starts claude or pi while it names waive-review anywhere (a pipe or heredoc can feed it), a few levels deep. */
 function launchesWaiver(text: string, depth: number): boolean {
+	const mentioned = /waive-review/i.test(text);
 	for (const words of splitSegments(tokenize(text))) {
-		const names = words.map((w) => commandName(unwrapToken(w)));
-		if (names.some((n) => n === "claude" || n === "pi") && words.some((w) => /waive-review/i.test(w))) return true;
-		if (depth < 3 && words.some((w) => w !== text && /\s/.test(w) && launchesWaiver(w, depth + 1))) return true;
+		let i = 0;
+		while (i < words.length) {
+			const word = unwrapToken(words[i]!);
+			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+				i += 1;
+				continue;
+			}
+			const wrapper = commandName(word);
+			if (!LAUNCH_WRAPPERS.has(wrapper)) break;
+			i += 1;
+			while (i < words.length && (words[i]!.startsWith("-") || (wrapper === "timeout" && /^\d/.test(words[i]!)) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!))) i += 1;
+		}
+		if (i >= words.length) continue;
+		const name = commandName(unwrapToken(words[i]!)).replace(/\.(exe|cmd|bat|ps1)$/, "");
+		if (mentioned && (name === "claude" || name === "claude-code" || name === "pi")) return true;
+		if (depth >= 3) continue;
+		if (LAUNCH_SHELLS.has(name)) {
+			const flag = words.findIndex((w, k) => k > i && /^-[a-z]*c[a-z]*$/.test(w));
+			if (flag >= 0 && words[flag + 1] !== undefined && launchesWaiver(words[flag + 1]!, depth + 1)) return true;
+		}
+		if (name === "eval" && launchesWaiver(words.slice(i + 1).join(" "), depth + 1)) return true;
 	}
 	return false;
 }
@@ -629,8 +658,8 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 	// The same segments as below, each with the folder it runs in as far as the guard can place it.
 	const placed = options.workspace ? segmentFolders(command, cwd, options.powershell) : [];
 	let unsafeBefore = false;
-	// A waived commit asks the user, but only once nothing else this command lands is refused.
-	let asked: GuardDecision | undefined;
+	// A waived commit asks the user, but only once nothing else this command lands is refused; the question names them all.
+	const asked: string[] = [];
 	// A parenthesis in quotes or after a backslash is an argument: the tokenizer drops its quotes, so only a command
 	// without one may drop a word that was a subshell's parenthesis alone (as Subshells tells them apart).
 	const count = (s: string) => s.match(/[()]/g)?.length ?? 0;
@@ -702,13 +731,13 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 					return { action: "confirm", reason: "Review gate: can't tell locally which commit this PR/MR merge lands. Check that its head commit has a Yes review, or merge it by branch name." };
 				}
 				const problem = uncovered(where, projectDir, base, ref, remote, root, options.verifiedAt);
-				if (problem?.kind === "ask") asked ??= { action: "confirm", reason: `Review gate: ${problem.text}` };
+				if (problem?.kind === "ask") asked.push(problem.text);
 				else if (problem?.kind === "plain") return { action: options.missing, reason: `Review gate: ${problem.text}` };
 				else if (problem) return decision(options.missing, problem.text, options);
 			}
 		}
 	}
-	return asked;
+	return asked.length === 0 ? undefined : { action: "confirm", reason: `Review gate: ${[...new Set(asked)].join(" ")}` };
 }
 
 /** The landings (not commits) of a command's segments, counted by what each lands where, so a message's text doesn't count. */
@@ -1079,10 +1108,31 @@ function uncovered(where: string, projectDir: string, base: string, ref: string,
 	// ref (no remote) the local base branch is all there is.
 	const chain: Chain = { where, rounds: reviews, anchor: anchorRef(where, remote, base), memo: new Map(), ancestors: new Map(), calls: 0 };
 	const anchor = chain.anchor;
-	if (match.bases.some((b) => chainOk(chain, b, sha, 1))) return undefined;
+	if (match.bases.some((b) => chainOk(chain, b, sha, 1))) {
+		// A review chain through a waived commit carries that commit's unreviewed content: the user confirms it at the landing.
+		const waived = waivedOnChain(reviews, match);
+		return waived === undefined ? undefined : { kind: "ask", text: `${short(sha)} has a reviewer Yes, but its review chain passes through ${short(waived)}, whose review the user waived with waive-review. Land it?` };
+	}
 	if (chain.calls >= MAX_CHAIN_CALLS) return review(`the review of ${short(sha)} chains through more review rounds than the guard checks (${MAX_CHAIN_CALLS} git calls). Review the whole branch from its merge-base.`);
 	const range = match.bases.length > 0 ? `${short(match.bases[0]!)}..${short(sha)}` : "no recorded range (a review from before ranges were recorded)";
 	return review(`the review of ${short(sha)} does not cover the whole branch: it covers ${range}, and nothing reviewed connects it to ${anchor.replace(/^refs\/(remotes|heads)\//, "")}. Review the whole branch from its merge-base, or the commits before ${short(match.bases[0] ?? sha)}.`);
+}
+
+/** A `Waived` round the review chain from `round` passes through (any base it names, back to `MAX_CHAIN` rounds), if any. */
+function waivedOnChain(rounds: ReviewRound[], round: ReviewRound): string | undefined {
+	const bySha = new Map(rounds.map((r) => [r.sha, r]));
+	const seen = new Set<string>();
+	const todo = [...round.bases];
+	while (todo.length > 0 && seen.size < MAX_CHAIN) {
+		const sha = todo.pop()!;
+		if (seen.has(sha)) continue;
+		seen.add(sha);
+		const link = bySha.get(sha);
+		if (link === undefined) continue;
+		if (link.verdict === "Waived") return link.sha;
+		todo.push(...link.bases);
+	}
+	return undefined;
 }
 
 /**
@@ -1094,15 +1144,16 @@ function uncovered(where: string, projectDir: string, base: string, ref: string,
 function sameChange(where: string, reviewed: string, anchor: string, base: string, tree: string): boolean {
 	const from = git(where, ["merge-base", reviewed, anchor]);
 	if (!from) return false;
-	const patch = gitRaw(where, ["diff", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", from, reviewed]);
-	if (patch === undefined) return false;
+	// Bytes, not text: a file in another encoding than UTF-8 must replay as it is.
+	const diff = spawnSync("git", ["-c", "core.quotePath=false", "diff", "-U3", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", from, reviewed], { cwd: where, timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
+	if (diff.status !== 0) return false;
 	const dir = mkdtempSync(join(tmpdir(), "eng-kit-carry-"));
 	try {
-		const run = (args: string[], input?: string) => spawnSync("git", args, { cwd: where, encoding: "utf8", input, timeout: GIT_TIMEOUT_MS, env: { ...process.env, GIT_INDEX_FILE: join(dir, "index") } });
+		const run = (args: string[], input?: Buffer) => spawnSync("git", args, { cwd: where, input, timeout: GIT_TIMEOUT_MS, env: { ...process.env, GIT_INDEX_FILE: join(dir, "index") } });
 		if (run(["read-tree", base]).status !== 0) return false;
-		if (patch !== "" && run(["apply", "--cached", "--whitespace=nowarn"], patch).status !== 0) return false;
+		if (diff.stdout.length > 0 && run(["-c", "apply.whitespace=nowarn", "-c", "apply.ignoreWhitespace=no", "apply", "--cached"], diff.stdout).status !== 0) return false;
 		const written = run(["write-tree"]);
-		return written.status === 0 && written.stdout.trim() === tree;
+		return written.status === 0 && written.stdout.toString().trim() === tree;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -1114,32 +1165,43 @@ const MAX_ROUNDS = 2;
 const MAX_ROUND_COMMITS = 200;
 /** Reviewed commits, newest first and not yet on the base, that a carry compares with the landed commit. */
 const MAX_CARRY = 5;
+/** Recorded rounds a carry looks through for those, landed ones included. */
+const MAX_CARRY_SCAN = 50;
+/** The carry's share of the hook's 10 s: past it the landing gets the ordinary review reason, never a pass. */
+const CARRY_BUDGET_MS = 3000;
 
 /**
  * The newest review of the same change as `sha` (see `sameChange`) among the last few, carried to `sha` when it is a Yes
- * that covered its whole branch and the checks passed on `sha`: `true` when recorded, a reason when the checks
- * haven't passed yet, undefined when no review of the same change can carry.
+ * that covered its whole branch, through no waived commit, and the checks passed on `sha`'s content: `true` when
+ * recorded, a reason when the checks haven't passed yet, undefined when nothing can carry (the ordinary review reason).
  */
 function carry(where: string, projectDir: string, sha: string, reviews: ReviewRound[], anchor: string, root: string | undefined, verifiedAt?: VerifiedAt): true | string | undefined {
+	const deadline = Date.now() + CARRY_BUDGET_MS;
 	const base = git(where, ["merge-base", sha, anchor]);
 	const tree = git(where, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]);
 	if (!base || !tree) return undefined;
+	// The paths a change touches, and how: a cheap filter before a replay, equal for any rebase of the same change.
+	const paths = (from: string, to: string) => git(where, ["diff", "--name-status", "--no-renames", "-z", from, to]);
+	const mine = paths(base, sha);
+	if (mine === undefined) return undefined;
 	let compared = 0;
-	for (const round of reviews) {
-		if (compared >= MAX_CARRY) return undefined;
+	for (const round of reviews.slice(0, MAX_CARRY_SCAN)) {
+		if (compared >= MAX_CARRY || Date.now() > deadline) return undefined;
 		if (round.sha === sha || isAncestor(where, round.sha, anchor)) continue;
 		compared += 1;
-		if (!sameChange(where, round.sha, anchor, base, tree)) continue;
+		const from = git(where, ["merge-base", round.sha, anchor]);
+		if (!from || paths(from, round.sha) !== mine || !sameChange(where, round.sha, anchor, base, tree)) continue;
 		// The newest review of this change decides: an older Yes never overrides a later No, and a waiver stays with its commit.
 		if (round.verdict !== "Yes") return undefined;
-		// Only a Yes whose own range reached the base carries; the carried record then covers the whole branch.
+		// Only a Yes whose own range reached the base, through no waived commit, carries; the carried record covers the whole branch.
 		const chain: Chain = { where, rounds: reviews, anchor, memo: new Map(), ancestors: new Map(), calls: 0 };
-		if (!round.bases.some((b) => chainOk(chain, b, round.sha, 1))) return undefined;
+		if (!round.bases.some((b) => chainOk(chain, b, round.sha, 1)) || waivedOnChain(reviews, round) !== undefined) return undefined;
 		const verified = verifiedAt?.(where, sha) ?? "the checks pass on it";
+		if (typeof verified === "object") return undefined;
 		if (verified !== true) {
 			return `no reviewer verdict recorded for ${short(sha)}; it is the same change as ${short(round.sha)}, whose Yes carries over once ${verified}. No new review is needed for that.`;
 		}
-		const report = `Yes carried from ${short(round.sha)} (${round.sha}): the same change on a newer base, and the checks passed on this commit.`;
+		const report = `Yes carried from ${short(round.sha)} (${round.sha}): the same change on a newer base, and the checks passed on its content.`;
 		const recorded = recordVerdict(projectDir, sha, "Yes", { promptId: `carried-${Date.now()}`, run: "carried" }, root, { base, report });
 		return typeof recorded === "string" ? `no reviewer verdict recorded for ${short(sha)}; carrying the Yes of ${short(round.sha)} failed: ${recorded}.` : true;
 	}

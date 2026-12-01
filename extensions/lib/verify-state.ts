@@ -19,10 +19,11 @@ interface SharedState {
 	 */
 	creditByContent?: (ctx: ExtensionContext) => Tree | undefined;
 	/**
-	 * Whether the checks passed on exactly `sha`'s content (checked out, nothing changed on top, the content key of the
-	 * last passing run of every check): `true`, or what must happen first. The guard's review gate carries a Yes only then.
+	 * Whether the checks passed on exactly `sha`'s content (the content key of that commit equals the one the last passing
+	 * run of every check stored, wherever HEAD is): `true`, what must happen first, or `cannot` when no run here can prove
+	 * it. The guard's review gate carries a Yes only on `true`.
 	 */
-	verifiedAt?: (ctx: ExtensionContext, sha: string) => true | string;
+	verifiedAt?: (ctx: ExtensionContext, where: string, sha: string) => true | string | { cannot: string };
 }
 const store = globalThis as typeof globalThis & { [KEY]?: SharedState };
 

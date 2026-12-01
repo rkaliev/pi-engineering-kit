@@ -2687,8 +2687,8 @@ test("review gate: a file hidden while the reviewer ran isn't credited by conten
 });
 
 /** A repository on a work branch with one commit and `npm test` as its check, with the guard loaded on its own stores. */
-function reviewRepo() {
-	const dir = project({ "README.md": "x\n", ".pi/verify.json": JSON.stringify({ commands: ["npm test"] }) });
+function reviewRepo(commands = ["npm test"]) {
+	const dir = project({ "README.md": "x\n", ".pi/verify.json": JSON.stringify({ commands }) });
 	const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout.trim();
 	git("init", "-q", "-b", "main");
 	git("config", "user.email", "t@example.com");
@@ -2746,7 +2746,10 @@ test("/waive-review records a waiver for HEAD, which lands that commit only", as
 	const r = reviewRepo();
 	assert.equal((await r.pr())?.block, true);
 	await r.g.commands.get("waive-review").handler("", ctx(r.dir, { hasUI: false }));
-	assert.equal((await r.pr())?.block, true, "without a UI the command isn't the user's word: nothing waived");
+	const noWaiver = ctx(r.dir, { confirm: false });
+	await r.pr(noWaiver);
+	assert.match(noWaiver.asked[0]!, /no reviewer verdict recorded/, "without a UI the command isn't the user's word: nothing waived");
+	assert.doesNotMatch(noWaiver.asked[0]!, /waived its review/);
 	const c = ctx(r.dir);
 	await r.g.commands.get("waive-review").handler("", c);
 	const head = r.git("rev-parse", "HEAD").slice(0, 7);
@@ -2757,7 +2760,9 @@ test("/waive-review records a waiver for HEAD, which lands that commit only", as
 	writeFileSync(join(r.dir, "b.ts"), "export const b = 1;\n");
 	r.git("add", "-A");
 	r.git("commit", "-qm", "b");
-	assert.equal((await r.pr())?.block, true, "the next commit isn't waived");
+	const next = ctx(r.dir, { confirm: false });
+	await r.pr(next);
+	assert.match(next.asked[0]!, /no reviewer verdict recorded/, "the next commit isn't waived");
 });
 
 test("review gate: a Yes carries to a conflict-free rebase only on verified content", async () => {
@@ -2819,4 +2824,46 @@ test("review dispatch: in a folder of repositories the rounds are the reviewer's
 	const dispatch = (input: Record<string, unknown>, c = ctx(ws, { confirm: false })) => g.emit("tool_call", { toolName: "subagent", toolCallId: `s${Math.random()}`, input }, c);
 	assert.equal((await dispatch({ agent: "reviewer", task: "review", cwd: "a" }))?.block, true, "a has two rounds");
 	assert.equal(await dispatch({ agent: "reviewer", task: "review", cwd: "b" }), undefined, "b's review isn't held by a's rounds");
+});
+
+test("review gate: a run of only some checks in a verified state doesn't prove the content for a carry", async () => {
+	const r = reviewRepo(["npm test", "npm run lint"]);
+	await r.reviewed(r.git("rev-parse", "HEAD"), "Yes", r.git("rev-parse", "main"));
+	await r.g.emit("session_start", {}, ctx(r.dir));
+	await r.g.tools.get("run_verification").execute("id", {}, undefined, undefined, ctx(r.dir));
+	// Every check passed on this content; then the branch is rebased where the session doesn't see it.
+	r.git("switch", "-q", "main");
+	writeFileSync(join(r.dir, "other.ts"), "export const other = 1;\n");
+	r.git("add", "-A");
+	r.git("commit", "-qm", "other");
+	r.git("switch", "-q", "feat/a");
+	r.git("rebase", "-q", "main");
+	await r.g.tools.get("run_verification").execute("id", { only: ["npm test"] }, undefined, undefined, ctx(r.dir));
+	const asked = ctx(r.dir, { confirm: false });
+	await r.pr(asked);
+	assert.match(asked.asked[0]!, /run the run_verification tool/, "one of two checks on the rebased content proves nothing");
+	await r.g.tools.get("run_verification").execute("id", {}, undefined, undefined, ctx(r.dir));
+	assert.equal(await r.pr(), undefined, "every check passed on it: the Yes carries");
+});
+
+test("review dispatch: each reviewer step's own cwd decides its rounds", async () => {
+	const r = reviewRepo();
+	const main = r.git("rev-parse", "main");
+	const head = r.git("rev-parse", "HEAD");
+	await r.reviewed(head, "No", main);
+	writeFileSync(join(r.dir, "a.ts"), "export const a = 2;\n");
+	r.git("commit", "-qam", "fix");
+	await r.reviewed(r.git("rev-parse", "HEAD"), "With fixes", head);
+	await r.g.tools.get("run_verification").execute("id", {}, undefined, undefined, ctx(r.dir));
+	const other = temp("guard-other-");
+	const declined = ctx(r.dir, { confirm: false });
+	const call = { cwd: other, tasks: [{ agent: "scout", task: "x" }, { agent: "reviewer", task: "review", cwd: r.dir }] };
+	assert.equal((await r.g.emit("tool_call", { toolName: "subagent", toolCallId: "t1", input: call }, declined))?.block, true);
+	assert.match(declined.asked[0]!, /two review rounds without a Yes/, "the step's cwd names the branch with two rounds");
+});
+
+test("run_verification runs alone, never beside another call of the same message", () => {
+	const { pi, tools } = fakePi();
+	verify(pi);
+	assert.equal(tools.get("run_verification").executionMode, "sequential");
 });

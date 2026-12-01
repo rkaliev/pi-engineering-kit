@@ -346,6 +346,19 @@ function fileModeOff(dir: string, deadline: number): boolean {
  * Whether `sha` (at least 7 hex digits) is the HEAD of the fingerprinted tree, or of one of its workspace repositories, with
  * nothing listed in that repository: the commit then holds exactly the content the working tree does there.
  */
+/**
+ * The tree to key for commit `sha` of the repository at `repo` (a folder of the project, `""` for the project itself):
+ * that commit's files in place of the repository's working state, and in a workspace everything else as `fresh` holds
+ * it. Its content key equals a verified key exactly when the checks passed on that content, wherever HEAD is.
+ * Undefined when the repository isn't one `fresh` covers or isn't fingerprinted in it.
+ */
+export function commitTree(fresh: Tree | undefined, repo: string, sha: string): Tree | undefined {
+	if (fresh?.heads === undefined) return repo === "" ? { head: sha, files: {} } : undefined;
+	if (!Object.hasOwn(fresh.heads, repo) || (fresh.blind ?? []).includes(repo)) return undefined;
+	const files = Object.fromEntries(Object.entries(fresh.files).filter(([path]) => !path.startsWith(`${repo}/`)));
+	return { ...fresh, heads: { ...fresh.heads, [repo]: sha }, files };
+}
+
 export function cleanAt(tree: Tree, sha: string): boolean {
 	if (!/^[0-9a-f]{7,64}$/i.test(sha)) return false;
 	const named = (head: string) => head !== "" && head.toLowerCase().startsWith(sha.toLowerCase());

@@ -13,6 +13,7 @@
  *   gate (an approved design or plan must be committed), the working-docs gate (implemented task
  *   files must be deleted) and the PR feedback gate (unanswered review items on a GitHub PR this prompt touched).
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,11 +23,12 @@ import { readProjectJson } from "./lib/config.ts";
 import { approvalReminder, taskFileReminders, taskFileWarning } from "./lib/approvals.ts";
 import { WORK_DOC_DIRS, workDocsReminder } from "./lib/workdocs.ts";
 import { commandMatches, commandsUnder, owedCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE, type VerifyConfig } from "./lib/commands.ts";
+import { canonical } from "./lib/repos.ts";
 import { guardScope } from "./lib/scope.ts";
 import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./lib/pr-feedback.ts";
 import { touchedPrs } from "./lib/reviews.ts";
 import { verifyState } from "./lib/verify-state.ts";
-import { callChangesSplit, cleanAt, contentKey, ignoredPath, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./lib/worktree.ts";
+import { callChangesSplit, commitTree, contentKey, ignoredPath, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./lib/worktree.ts";
 
 const TAIL_CHARS = 4000;
 const DEFAULT_TIMEOUT_SEC = 600;
@@ -131,15 +133,20 @@ export default function verifyExtension(pi: ExtensionAPI) {
 		return now;
 	};
 	verifyState.creditByContent = (ctx) => creditByContent(ctx);
-	verifyState.verifiedAt = (ctx, sha) => {
+	verifyState.verifiedAt = (ctx, where, sha) => {
 		const { commands, error } = resolveVerifyCommands(ctx.cwd);
-		if (error || commands.length === 0) return "checks are configured and pass on it (none can be read here, so the Yes can't carry: review this commit)";
+		if (error || commands.length === 0) return { cannot: "no verification commands can be read here" };
+		if (gitOff) return { cannot: "the working tree isn't fingerprinted in this session" };
 		const run = "the checks pass on it: run the run_verification tool";
+		if (verifiedKey === undefined) return run;
+		const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: where, encoding: "utf8", timeout: 5000 });
+		const repo = top.status === 0 ? relative(canonical(ctx.cwd), canonical(top.stdout.trim())) : undefined;
 		const now = treeFingerprint(ctx.cwd, resolveIgnore(ctx.cwd), {}, { skip: [...slowParts], previous: tree });
-		if (!now || !cleanAt(now, sha)) return `${sha.slice(0, 7)} is checked out with nothing changed on top of it (commit or stash the rest), and ${run}`;
-		if (unverified || verifiedKey === undefined || gitOff) return run;
-		return contentKey(ctx.cwd, now, commands, { ignore: resolveIgnore(ctx.cwd) }) === verifiedKey ? true : run;
+		const commit = repo === undefined || repo.startsWith("..") ? undefined : commitTree(now, repo, sha);
+		if (commit === undefined) return { cannot: "the commit's repository isn't fingerprinted in this session" };
+		return contentKey(ctx.cwd, commit, commands, { ignore: resolveIgnore(ctx.cwd) }) === verifiedKey ? true : run;
 	};
+
 
 	/**
 	 * Counts edited `paths`: each owes the commands whose verify.json `paths` cover it (every command without an entry),
@@ -492,6 +499,9 @@ export default function verifyExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "run_verification",
 		label: "Run verification",
+		// Alone, never beside another call in the same message: a call that moves the checkout while the checks run would
+		// be keyed as checked content.
+		executionMode: "sequential",
 		description:
 			"Run the project's verification commands (tests, typecheck, lint, build) from .pi/verify.json, AGENTS.md or the project's manifests and return pass/fail with the failing output tail.",
 		promptSnippet: "run_verification: run the project's tests/typecheck/lint/build and get evidence",

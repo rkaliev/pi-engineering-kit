@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { slowGit } from "./slow-git.ts";
-import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
+import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
 import { blankQuoted, quotedComments, segmentFolders, stripRedirects } from "../extensions/lib/shell.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -1881,4 +1881,69 @@ test("a Yes doesn't carry when the same line moved to another place with the sam
 	writeFileSync(join(r.dir, "README.md"), "  a\n  x\n  b\n  a\n  NEW\n  x\n  b\n");
 	r.git("commit", "-qam", "moved", "--amend");
 	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block");
+});
+
+test("a Yes whose review chain passes through a waived commit asks at the landing; it doesn't carry", () => {
+	const r = repo();
+	waiveReview(r.dir, WAIVER, r.root);
+	const fixed = r.commit({ "src/a.ts": "export const a = 2;\n" });
+	r.review(report(fixed, "Yes", r.head), "p2");
+	const asked = r.check("gh pr create --fill");
+	assert.equal(asked?.action, "confirm");
+	assert.match(asked!.reason!, new RegExp(`${fixed.slice(0, 7)} has a reviewer Yes, but its review chain passes through ${r.head.slice(0, 7)}, whose review the user waived`));
+	r.git("commit", "-q", "--amend", "-m", "reworded");
+	assert.equal(action(r.check("gh pr create --fill", VERIFIED)), "block", "no carry through a waived commit");
+});
+
+test("one question names every waived commit a command lands", () => {
+	const r = repo();
+	waiveReview(r.dir, WAIVER, r.root);
+	r.git("switch", "-qc", "feat/b");
+	const b = r.commit({ "src/b.ts": "export const b = 1;\n" });
+	waiveReview(r.dir, { promptId: "u2", run: "user-waiver" }, r.root);
+	const asked = r.check("git push origin feat/a:main feat/b:main");
+	assert.equal(asked?.action, "confirm");
+	assert.match(asked!.reason!, new RegExp(r.head.slice(0, 7)));
+	assert.match(asked!.reason!, new RegExp(b.slice(0, 7)));
+});
+
+test("a carry that no check run here could prove gets the ordinary review reason", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	rebasedOntoMovedBase(r);
+	const reason = r.check("gh pr create --fill", { ...OPTIONS, verifiedAt: () => ({ cannot: "no verification commands can be read here" }) })!.reason!;
+	assert.match(reason, /no reviewer verdict recorded/);
+	assert.match(reason, /requesting-code-review/);
+	assert.doesNotMatch(reason, /No new review is needed/);
+});
+
+test("a Yes carries for a file that isn't UTF-8", () => {
+	const r = repo();
+	writeFileSync(join(r.dir, "legacy.txt"), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, 0x6f, 0x6b, 0x0a]));
+	r.git("add", "legacy.txt");
+	r.git("commit", "-qm", "latin-1");
+	r.review(report(r.git("rev-parse", "HEAD"), "Yes", r.base));
+	rebasedOntoMovedBase(r);
+	assert.equal(r.check("gh pr create --fill", VERIFIED), undefined);
+});
+
+test("checkWaiverLaunch refuses starting claude or pi with waive-review, and nothing that only mentions it", () => {
+	for (const command of [
+		'claude -p "/eng-kit:waive-review"',
+		"npx @anthropic-ai/claude-code -p /eng-kit:waive-review",
+		"echo /eng-kit:waive-review | claude -p",
+		'bash -lc "claude -p /eng-kit:waive-review"',
+		"timeout 30 claude -p /eng-kit:waive-review",
+		'CLAUDE_X=1 claude.exe -p "/waive-review"',
+		"pi -p /waive-review",
+		'eval "pi -p /waive-review"',
+	]) assert.equal(checkWaiverLaunch(command)?.action, "block", command);
+	for (const command of [
+		'git commit -m "fix(review-gate): refuse starting claude or pi with waive-review"',
+		"git commit -F - <<'EOF'\nfix: guard\n\nshell calls that start claude or pi with waive-review are refused\nEOF",
+		'gh pr create --title "0.44.0" --body "the guard refuses claude -p /eng-kit:waive-review"',
+		'grep -rn "claude -p.*waive-review" lib',
+		'node --test --test-name-pattern "starting pi or Claude Code with waive-review" tests/extensions.test.ts',
+		"claude --version",
+	]) assert.equal(checkWaiverLaunch(command), undefined, command);
 });
