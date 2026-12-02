@@ -58,8 +58,7 @@ export function registerPrWatch(pi: ExtensionAPI, script: string): void {
 				return { content: [{ type: "text" as const, text: `repo must be a folder inside the session folder (${ctx.cwd}).` }], details: { pid: 0 } };
 			}
 			const key = `${repo}\0${params.pr ?? params.branch ?? ""}`;
-			// A watcher started without pr or branch follows the checkout's PR: it covers a later call that names it.
-			const current = running.get(key) ?? running.get(`${repo}\0`);
+			const current = running.get(key);
 			if (current?.child.pid !== undefined) {
 				const pid = current.child.pid;
 				return { content: [{ type: "text" as const, text: `A watcher for this PR is already running (pid ${pid}).` }], details: { pid } };

@@ -536,7 +536,7 @@ export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?:
 			// Without the feedback gate's notices, facts the watch requirement couldn't collect are still the user's to know.
 			if (!config.enabled) notes.push(...found.errors.map((e) => `PR watch not checked: ${e}`));
 			const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, options.watchRoot), p.head, alive, Date.now(), modesKey(modes)));
-			// A GitLab repository with merge request pipelines: the prompt's pushes there need `glab ci status --live` after them.
+			// A GitLab repository with a `.gitlab-ci.yml`: the prompt's pushes there (not to the base) need `glab ci status --live` after them.
 			const mrs = gitlabUnwatched(prTouched, mrWatched);
 			const key = [...unwatched.map((p) => `${p.pr}@${p.head}`), ...mrs.map((m) => `mr:${m.dir}@${m.branch ?? ""}`)].sort().join(",");
 			// Once per set of unwatched heads in a prompt: the same set again is a note for the user.

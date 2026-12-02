@@ -24,6 +24,6 @@ Before opening a PR/MR, merging into the base branch, pushing to it or pushing t
 |---|---|---|---|
 | `checks: local`, `review: local` | need the `Yes` | needs the `Yes` | before the PR |
 | `checks: ci`, `review: local` | need the fast checks (verify.json `fast`) passed on the commit sent, no `Yes` | needs the `Yes`; a local landing (not a PR merge) also needs every check passed on the landed commit | after CI: the watcher reports `review-due` once every check passed on a head without a `Yes`; review that head, and its `ready` follows the `Yes` |
-| `review: server` | every check passed on the commit sent (with `checks: ci` too: the fast ones), no `Yes` | needs the `Yes` | the server's: the watcher's `ready` waits for a review of the head by a repository member, collaborator or bot other than the PR author and your `gh` login, or a passing `reviewCheck`; without one it ends `blocked` with `no-review` |
+| `review: server` | every check passed on the commit sent (with `checks: ci` too: the fast ones), no `Yes` | needs the `Yes`; with `checks: ci` too, a local landing (not a PR merge) also needs every check passed on the landed commit | the server's: the watcher's `ready` waits for a review of the head by a repository member, collaborator or bot other than the PR author and your `gh` login, or a passing `reviewCheck`; without one it ends `blocked` with `no-review` |
 
 Under `checks: ci` the reviewer starts once the fast checks passed on the current edits; CI runs the rest. Under either mode a watcher must follow the PR (git-workflow, "After a push").
