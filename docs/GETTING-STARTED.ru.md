@@ -187,13 +187,13 @@ pi install <kit>      # для всех твоих проектов (~/.pi/agent
 
 Себе, для всех проектов:
 ```bash
-pi install git:github.com/rkaliev/pi-engineering-kit@v0.44.0
+pi install git:github.com/rkaliev/pi-engineering-kit@v0.45.0
 ```
 
 Для команды — одна строка в проекте:
 ```bash
 cd ~/projects/my-app
-pi install -l git:github.com/rkaliev/pi-engineering-kit@v0.44.0
+pi install -l git:github.com/rkaliev/pi-engineering-kit@v0.45.0
 git add .pi/settings.json && git commit -m "chore: enable pi-engineering-kit"
 ```
 
@@ -218,6 +218,7 @@ git add .pi/settings.json && git commit -m "chore: enable pi-engineering-kit"
 
 - Если в проекте нет `AGENTS.md`, команда предложит запустить `/onboard`: агент изучит репозиторий, прогонит команды и предложит AGENTS.md.
 - Команда также сообщает, если CI запускает не все команды проверки или в нём нет job `working-docs` (оба добавляет скилл ci-quality-gates). Команда проверки Turbo считается покрытой, если шаг CI запускает `turbo run` с её задачами (любой порядок, `--affected` и другие безвредные флаги; `--filter` и `--dry-run` не покрывают).
+- Если CI проекта запускается на pull request (GitHub workflow на `pull_request`, GitLab pipeline на merge request), план ещё предложит `"checks": "ci"` в guard.json и список `fast` в verify.json (его линтеры и проверки типов); для существующих файлов он назовёт ключи, которые стоит добавить. Тогда агент перед push гоняет только быстрые проверки и открывает PR без предварительного локального ревью; всё остальное прогоняет CI, а агент следит за PR через `watch_pr`, пока CI (и ревью) не дадут результат. Не добавляй ключ, если нужен строгий локальный режим. Если каждый PR ревьюит ревьюер на сервере (обязательное ревью, бот), добавь `"review": "server"` сам (и `"reviewCheck": "<имя check>"`, если о ревью сообщает check). Режимы действуют только в доверенном проекте. Подробнее: README, **gate modes**.
 - `/kit-init --yes` создаёт всё недостающее без вопросов. Это удобно для скриптов.
 - `/kit-init --test-hygiene` ещё копирует в `.ci/test-hygiene.mts` проверку гигиены тестов для CI, не зависящую от стека (job для неё добавляет скилл ci-quality-gates) или заменяет старую копию. Без флага она только предлагается. Флаги сочетаются (`/kit-init --yes --test-hygiene`), и команда дополняет каждый из них.
 
@@ -272,6 +273,8 @@ pi
 - **Guard спрашивает перед ревью: «two review rounds without a Yes».** У ветки два раунда с последнего `Yes`. Выбери: выпускать как есть или исправить находки без нового раунда (потом набери `/waive-review`), либо разреши ещё раунд. Ревью непроверенных правок guard просто блокирует: сначала проверки.
 - **После push приходит «PR feedback gate: …» или уведомление «PR feedback not checked».** В PR есть замечания без ответа от твоего логина в `gh`. Агент исправляет или отвечает на каждое (receiving-code-review); список печатает `node <kit>/scripts/pr-state.ts`. «Not checked» значит, что `gh` не установлен, не залогинен (`gh auth login`) или GitHub не ответил вовремя; пока проверки не было, PR не готов. Ботов и авторов, которым отвечать не нужно, внеси в `prFeedback.ignore` в `.pi/guard.json`; `"prFeedback": {"enabled": false}` выключает гейт (в доверенных проектах).
 - **Как попросить агента довести PR до готовности?** Попроси («следи за PR», «следи за CI»). Он вызывает `watch_pr` и просыпается, только когда упал check, пришли замечания, появился конфликт или PR готов, смёржен или закрыт; тогда он чинит, отвечает или сообщает тебе. Merge остаётся за тобой.
+- **Guard спрашивает перед push: «Fast checks: … goes to the remote once the fast checks pass on it».** В проекте `"checks": "ci"`, и быстрые проверки не прошли на отправляемом коммите. Агент запускает `run_verification` с командами `only` из причины и пушит снова; остальное прогонит CI.
+- **Follow-up пишет «PR watch: …».** При `"checks": "ci"` или `"review": "server"` за PR, в который пушил промпт, нужно следить, пока CI (и ревью) не дадут результат. Агент вызывает `watch_pr`, как в нём сказано (`repo`, `pr`), и завершает ход. На GitLab follow-up называется «MR watch» и просит вызвать `glab ci status --live`.
 - **Verify-гейт пишет, что команд проверки нет.** Он не нашёл их ни в `.pi/verify.json`, ни в AGENTS.md, ни в манифестах проекта, поэтому не может проверить правки и не присылает follow-up. Запусти `/kit-init` или заполни `.pi/verify.json` или секцию `## Commands` в AGENTS.md.
 - **Как посмотреть, что загружено.** `pi list` показывает пакеты, `pi config` включает и выключает отдельные ресурсы пакета.
 

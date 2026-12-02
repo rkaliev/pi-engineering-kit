@@ -63,6 +63,13 @@ export interface ReviewGateOptions {
 	repoOf?: (dir: string) => string | undefined;
 	/** Whether the session's checks passed on content equal to `sha` (a clean tree there): a Yes carries over only then. */
 	verifiedAt?: VerifiedAt;
+	/** A new PR and a push to a PR branch need no Yes (`review: "server"`, or `checks: "ci"` where CI runs on the PR). */
+	prWithoutYes?: boolean;
+	/**
+	 * `checks: "ci"`: a landing on the base also needs every check passed on the landed commit, since its Yes may rest on
+	 * the fast checks alone and CI ran on the PR, not on this commit (user decision 2026-12-01).
+	 */
+	baseChecks?: VerifiedAt;
 }
 
 /**
@@ -566,6 +573,100 @@ function launchesWaiver(text: string, depth: number): boolean {
 	return false;
 }
 
+/** What the sent-commit gate weighs: which checks must have passed on the commit sent, and how to say it. */
+export interface SentCommitOptions {
+	/** Whether those checks passed on a commit: `true`, what must happen first, or `cannot` (the gate then asks why). */
+	fastAt: VerifiedAt;
+	/** How to run them, as a phrase (see `DispatchState`). */
+	verifyLine: string;
+	/** The reason's first word: "Fast checks" (`checks: "ci"`, the default) or "Checks" (`review: "server"` alone). */
+	label?: string;
+	/** What follows the reason; default " CI runs the rest." */
+	rest?: string;
+	/** The verification commands, which may run before the push in the same command, as read-only steps may. */
+	verify?: string[];
+	powershell?: boolean;
+	/** Whether a listed path (relative to the repository `where`) is one the content key reads; others aren't named as a difference. */
+	keyed?: (where: string, path: string) => boolean;
+}
+
+/**
+ * Under the gate modes: a push or a new PR/MR is refused unless the checks passed on the commit it sends (`fastAt`).
+ * A commit, switch or other ref move before the push in the same command hides which commit it sends: the push must
+ * run on its own. A source that doesn't resolve, and a check that can't be made, ask, naming why.
+ */
+export function checkFastLanding(command: string, cwd: string, options: SentCommitOptions): GuardDecision | undefined {
+	return judgeReadings(command, (text) => fastGate(text, cwd, options));
+}
+
+function fastGate(command: string, cwd: string, options: SentCommitOptions): GuardDecision | undefined {
+	const label = options.label ?? "Fast checks";
+	const rest = options.rest ?? " CI runs the rest.";
+	const shell = new Subshells(cwd, command);
+	let unsafeBefore = false;
+	for (const { raw, alone, before } of segmentsOf(tokenize(stripRedirects(command)))) {
+		shell.enter(raw, before);
+		const tokens = raw.map((t) => t.replace(/^\(+|\)+$/g, "")).filter(Boolean);
+		const several = tokens.some((t) => OPERATOR_WORD.test(t) || BARE_OPERATORS.has(t.replaceAll("\0", "")));
+		const found = allLandings(tokens);
+		if (found.every((l) => l.kind === "commit")) {
+			if (found.length > 0 || several || (shell.move(raw, alone, before) !== "plain" && !isSafe(tokens, options.verify ?? [], tokens, options.powershell))) unsafeBefore = true;
+			continue;
+		}
+		const dir = shell.dir;
+		for (const l of found) {
+			// A commit or a local merge makes a new commit: a later push sends that, not what the guard sees now.
+			if (l.kind === "commit" || l.kind === "merge") {
+				unsafeBefore = true;
+				continue;
+			}
+			// A PR merge is the review gate's; a push that deletes a branch sends no commit.
+			if (l.kind === "pr" && l.merge) continue;
+			if (l.kind === "push" && tokens.some((t) => t === "--delete" || t === "-d")) continue;
+			if (unsafeBefore || several) {
+				return { action: "block", reason: `${label}: this command runs a step before it pushes that may commit or move a ref (only read-only steps and the verification commands may come first), so the guard can't tell which commit it sends. Run the push as its own command.` };
+			}
+			const where = dir === undefined ? undefined : "dir" in l && l.dir ? follow(dir, l.dir) : dir;
+			if (where === undefined) return { action: "block", reason: `${label}: can't tell which checkout this command pushes from. Run it from the checkout itself.` };
+			for (const ref of sentRefs(l)) {
+				// A PR head written as `owner:branch` is that branch here.
+				const source = l.kind === "pr" ? ref.replace(/^[^:/]+:/, "") : ref;
+				const sha = git(where, ["rev-parse", "--verify", "--quiet", `${source}^{commit}`]);
+				if (!sha) {
+					return { action: "confirm", reason: `${label}: can't resolve ${source} to a commit here (a branch only on the remote, or one this command makes), so the guard can't check what it sends.` };
+				}
+				const verified = options.fastAt(where, sha);
+				if (verified === true) continue;
+				if (typeof verified === "object") return { action: "confirm", reason: `${label}: can't check ${short(sha)} before it goes to the remote: ${verified.cannot}.` };
+				return { action: "block", reason: `${label}: ${short(sha)} goes to the remote once ${verified}: run ${options.verifyLine}, then push again.${differs(where, sha, options.keyed)}${rest}` };
+			}
+		}
+	}
+	return undefined;
+}
+
+/** Why running the checks may not clear the gate: they key the working tree, which isn't that commit. */
+function differs(where: string, sha: string, keyed: (where: string, path: string) => boolean = () => true): string {
+	const head = git(where, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+	if (head !== sha) return ` The checks run on the working tree, which holds ${head ? short(head) : "no commit"}, not ${short(sha)}: check it out first.`;
+	// Porcelain paths are the repository's, from its top folder, whatever folder the push runs in.
+	const top = git(where, ["rev-parse", "--show-toplevel"]) ?? where;
+	const listed = (gitRaw(where, ["status", "--porcelain", "--untracked-files=all"]) ?? "")
+		.split("\n")
+		.map((l) => l.slice(3).trim())
+		.filter((p) => p !== "" && keyed(top, p));
+	if (listed.length === 0) return "";
+	const shown = listed.slice(0, 5).join(", ") + (listed.length > 5 ? `, and ${listed.length - 5} more` : "");
+	return ` The working tree differs from that commit (${shown}), and the checks key the working tree: commit, stash or ignore those first.`;
+}
+
+/** The refs whose commits a push or a new PR sends: each refspec's source (HEAD without one), or the PR's head branch. */
+function sentRefs(l: Exclude<Landing, { kind: "commit" } | { kind: "merge" }>): string[] {
+	if (l.kind === "pr") return [l.target ?? "HEAD"];
+	if (l.all || l.refspecs.length === 0) return ["HEAD"];
+	return l.refspecs.map((r) => r.replace(/^\+/, "").split(":")[0]!).filter((r) => r !== "");
+}
+
 /** What `checkReviewDispatch` weighs before a kit reviewer runs. */
 export interface DispatchState {
 	/** Edits since the last passing run of the checks. */
@@ -688,6 +789,8 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 				unsafeBefore = true;
 				continue;
 			}
+			// A new PR lands nothing by itself; with prWithoutYes it needs no Yes (CI and a server review run on it).
+			if (l.kind === "pr" && !l.merge && options.prWithoutYes) continue;
 			// After a switch or commit in the same command, a merge may land on the base: its target is unknown.
 			if (l.kind === "merge" && unsafeBefore) {
 				return decision(options.missing, "this command moves HEAD before it merges, so the guard can't see where the merge lands. Run the merge as its own command.", options);
@@ -721,7 +824,8 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 			if (!base) continue;
 			const land = l.kind === "push" ? withDestination(l, where) : l;
 			const remote = land.kind === "push" && land.remote ? land.remote : "origin";
-			const refs = targets(land, where, base, land.kind === "push" ? prBranches(projectDir, where, remote, anchorRef(where, remote, base), root) : []);
+			// With prWithoutYes a PR branch isn't a landing: only the base is.
+			const refs = targets(land, where, base, land.kind === "push" && !options.prWithoutYes ? prBranches(projectDir, where, remote, anchorRef(where, remote, base), root) : []);
 			if (refs.length === 0) continue;
 			if (unsafeBefore) {
 				return decision(options.missing, "this command runs a step before it lands that may commit or move a ref (only read-only steps and the project's verification commands may come first), so the guard can't see what it lands. Run the landing as its own command.", options);
@@ -734,6 +838,10 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 				if (problem?.kind === "ask") asked.push(problem.text);
 				else if (problem?.kind === "plain") return { action: options.missing, reason: `Review gate: ${problem.text}` };
 				else if (problem) return decision(options.missing, problem.text, options);
+				// Only a local landing (a push to the base, a local merge): a PR merge lands the head CI ran on.
+				const checked = options.baseChecks && l.kind !== "pr" ? baseChecked(where, base, ref, remote, options.baseChecks, options.missing) : undefined;
+				if (checked?.action === "confirm") asked.push(checked.reason!.replace(/^Review gate: /, ""));
+				else if (checked) return checked;
 			}
 		}
 	}
@@ -1070,6 +1178,19 @@ function targets(l: Exclude<Landing, { kind: "commit" }>, where: string, base: s
 interface Problem {
 	kind: "review" | "plain" | "ask";
 	text: string;
+}
+
+/** Under `baseChecks`: a commit not yet on the remote base lands only once every check passed on it. */
+/** `missing`: what an unchecked commit gets, as for a missing review (pi asks, Claude Code refuses). */
+function baseChecked(where: string, base: string, ref: string, remote: string, checks: VerifiedAt, missing: "block" | "confirm"): GuardDecision | undefined {
+	const sha = git(where, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+	if (!sha) return undefined;
+	const tracking = `refs/remotes/${remote}/${base}`;
+	if (git(where, ["rev-parse", "--verify", "--quiet", tracking]) !== undefined && isAncestor(where, sha, tracking)) return undefined;
+	const verified = checks(where, sha);
+	if (verified === true) return undefined;
+	if (typeof verified === "object") return { action: "confirm", reason: `Review gate: can't check ${short(sha)} before it lands on the base: ${verified.cannot}.` };
+	return { action: missing, reason: `Review gate: ${short(sha)} lands on the base once ${verified}: under checks: ci its review may rest on the fast checks, and CI ran on the PR, not on this commit. Run every verification command on it first.` };
 }
 
 function uncovered(where: string, projectDir: string, base: string, ref: string, remote: string, root?: string, verifiedAt?: VerifiedAt): Problem | undefined {

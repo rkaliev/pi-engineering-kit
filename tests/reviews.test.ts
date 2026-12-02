@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { slowGit } from "./slow-git.ts";
-import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
+import { branchRounds, checkFastLanding, checkGateFiles, checkReview, checkReviewDispatch, checkWaiverLaunch, checkReviewerCommand, parseReview, readReports, readReviews, recordReview, reviewChain, roundNumber, highestFindingIds, holdBack, notePr, openPrBranches, recordVerdict, reviewsDir, settlePr, touchedPrs, waiveReview, type ReviewGateOptions } from "../extensions/lib/reviews.ts";
 import { blankQuoted, quotedComments, segmentFolders, stripRedirects } from "../extensions/lib/shell.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -1946,4 +1946,142 @@ test("checkWaiverLaunch refuses starting claude or pi with waive-review, and not
 		'node --test --test-name-pattern "starting pi or Claude Code with waive-review" tests/extensions.test.ts',
 		"claude --version",
 	]) assert.equal(checkWaiverLaunch(command), undefined, command);
+});
+
+test("prWithoutYes: a PR and a push to a PR branch need no Yes; landing on the base still does", () => {
+	const r = repo();
+	const options = { ...OPTIONS, prWithoutYes: true };
+	assert.equal(r.check("gh pr create --fill", options), undefined);
+	notePr(r.dir, "t1", "gh pr create --fill", r.dir, r.root);
+	settlePr(r.dir, "t1", true, r.root);
+	assert.equal(r.check("git push origin feat/a", options), undefined, "the PR's own branch");
+	assert.equal(action(r.check("git push origin feat/a", OPTIONS)), "block", "without the mode the PR branch is a landing");
+	assert.equal(action(r.check("git push origin feat/a:main", options)), "block");
+	assert.equal(action(r.check("gh pr merge 7", options)), "confirm", "a PR merge keeps asking");
+});
+
+test("checkFastLanding: a push or a new PR needs the fast checks on the commit it sends", () => {
+	const r = repo();
+	r.git("branch", "other", r.base);
+	const seen: string[] = [];
+	const missing = { fastAt: (_where: string, sha: string) => (seen.push(sha), "the fast checks pass on it"), verifyLine: "`node kit/verify.ts --only 'npm run lint'` as a command of its own" };
+	const cases: Array<[string, string]> = [
+		["git push -u origin feat/a", r.head],
+		["gh pr create --fill", r.head],
+		["git push origin other", r.base],
+		[`git push origin ${r.base}:refs/heads/x`, r.base],
+		["gh pr create --head other --fill", r.base],
+	];
+	for (const [command, sent] of cases) {
+		seen.length = 0;
+		const d = checkFastLanding(command, r.dir, missing);
+		assert.equal(d?.action, "block", command);
+		assert.match(d!.reason!, /node kit\/verify\.ts --only 'npm run lint'/);
+		assert.deepEqual(seen, [sent], `${command} checks the commit it sends`);
+	}
+	const ok = { fastAt: () => true as const, verifyLine: "x" };
+	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, ok), undefined);
+	assert.equal(checkFastLanding("git status && npm test", r.dir, missing), undefined, "no push, no PR");
+	assert.equal(checkFastLanding("git push --delete origin x", r.dir, missing), undefined, "deleting a branch sends no commit");
+	assert.equal(checkFastLanding("gh pr merge 7", r.dir, missing), undefined, "a merge is the review gate's");
+	assert.equal(checkFastLanding("git push -u origin feat/a", r.dir, { fastAt: () => ({ cannot: "no verification commands" }), verifyLine: "x" })?.action, "confirm", "a check it can't make asks, naming why (round 1, R4)");
+	const phrase = checkFastLanding("git push -u origin feat/a", r.dir, { ...missing, verifyLine: 'the run_verification tool with only: ["npm run lint"]' });
+	assert.match(phrase!.reason!, /: run the run_verification tool with only: \["npm run lint"\], then push again/, "verifyLine is a phrase, as checkReviewDispatch's is");
+});
+
+test("sent-commit gate: a commit, switch or amend before the push in one command asks for the push on its own", () => {
+	const r = repo();
+	const ok = { fastAt: () => true as const, verifyLine: "x" };
+	for (const command of ["git add -A && git commit -qm x && git push -u origin feat/a", "git switch -c feat/b && git push -u origin feat/b", "git commit --amend --no-edit && git push"]) {
+		const d = checkFastLanding(command, r.dir, ok);
+		assert.equal(d?.action, "block", command);
+		assert.match(d!.reason!, /as its own command/, command);
+	}
+	assert.equal(checkFastLanding("git status && npm test && git push -u origin feat/a", r.dir, { ...ok, verify: ["npm test"] }), undefined, "read-only steps and the checks may come first");
+});
+
+test("sent-commit gate: an unresolvable source and a working tree that differs from the commit are named", () => {
+	const r = repo();
+	const missing = { fastAt: () => "the fast checks pass on it", verifyLine: "the checks" };
+	const fork = checkFastLanding("gh pr create --head someone:feat/zzz --fill", r.dir, { fastAt: () => true as const, verifyLine: "x" });
+	assert.equal(fork?.action, "confirm", "round 2, Q13: it asks, as the plan said");
+	assert.match(fork!.reason!, /can't resolve/);
+	writeFileSync(join(r.dir, "scratch.ts"), "x\n");
+	const dirty = checkFastLanding("git push -u origin feat/a", r.dir, missing);
+	assert.match(dirty!.reason!, /scratch\.ts/);
+	assert.match(dirty!.reason!, /commit, stash or ignore/);
+	const all = checkFastLanding("git push -u origin feat/a", r.dir, { ...missing, label: "Checks", rest: "" });
+	assert.match(all!.reason!, /^Checks: /);
+	assert.doesNotMatch(all!.reason!, /CI runs the rest/);
+});
+
+// ---- Round 2 fixes (0.45.0) ----
+
+test("sent-commit gate: a merge before the push in one command asks for the push on its own (round 2, Q2)", () => {
+	const r = repo();
+	const d = checkFastLanding("git fetch origin && git merge origin/main && git push", r.dir, { fastAt: () => true as const, verifyLine: "x" });
+	assert.equal(d?.action, "block");
+	assert.match(d!.reason!, /may commit or move a ref/);
+});
+
+test("sent-commit gate: an unresolvable source asks; a PR head's owner is dropped (round 2, Q13)", () => {
+	const r = repo();
+	const ok = { fastAt: () => true as const, verifyLine: "x" };
+	assert.equal(checkFastLanding("gh pr create --head someone:feat/a --fill", r.dir, ok), undefined, "owner:branch names the local branch");
+	const d = checkFastLanding("gh pr create --head someone:feat/zzz --fill", r.dir, ok);
+	assert.equal(d?.action, "confirm");
+	assert.match(d!.reason!, /can't resolve/);
+});
+
+test("sent-commit gate: files the key doesn't read aren't named as the difference (round 2, Q14)", () => {
+	const r = repo();
+	writeFileSync(join(r.dir, "notes.md"), "x\n");
+	const d = checkFastLanding("git push -u origin feat/a", r.dir, { fastAt: () => "the checks pass on it", verifyLine: "x", keyed: (_where: string, path: string) => !path.endsWith(".md") });
+	assert.doesNotMatch(d!.reason!, /notes\.md|differs/);
+});
+
+test("baseChecks: under checks: ci a Yes lands on the base only once every check passed on the commit (round 2 decision)", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	const options = { ...OPTIONS, prWithoutYes: true };
+	assert.equal(r.check("git push origin feat/a:main", options), undefined, "a Yes alone, as today");
+	const missing = r.check("git push origin feat/a:main", { ...options, baseChecks: () => "the checks pass on it" });
+	assert.equal(action(missing), "block");
+	assert.match(String((missing as { reason?: string }).reason), /lands on the base once the checks pass on it/);
+	assert.equal(r.check("git push origin feat/a:main", { ...options, baseChecks: () => true as const }), undefined);
+	assert.equal(r.check("git push origin feat/a", { ...options, baseChecks: () => "the checks pass on it" }), undefined, "a PR branch isn't the base");
+});
+
+// ---- Round 3 fixes (0.45.0) ----
+
+test("baseChecks: a PR merge isn't a local landing; a local merge into the base is (round 3, T1)", () => {
+	const r = repo();
+	r.review(report(r.head, "Yes", r.base));
+	const options = { ...OPTIONS, prWithoutYes: true, baseChecks: () => "the checks pass on it" };
+	notePr(r.dir, "t1", "gh pr create --fill", r.dir, r.root);
+	settlePr(r.dir, "t1", true, r.root);
+	const merged = r.check("gh pr merge feat/a --squash", options);
+	assert.doesNotMatch(String(merged?.reason ?? ""), /lands on the base once/, "CI ran on the PR's head");
+	r.git("switch", "-q", "main");
+	const local = r.check("git merge --ff-only feat/a", options);
+	assert.equal(action(local), "block");
+	assert.match(String(local?.reason), /lands on the base once the checks pass on it/);
+});
+
+test("baseChecks: a question joins the waiver's instead of replacing it (round 3, T4)", () => {
+	const r = repo();
+	recordVerdict(r.dir, r.head, "Waived", { promptId: "p1", run: "user-waiver" }, r.root, { base: r.base });
+	const d = r.check("git push origin feat/a:main", { ...OPTIONS, prWithoutYes: true, baseChecks: () => ({ cannot: "no fingerprint" }) });
+	assert.equal(action(d), "confirm");
+	assert.match(String(d?.reason), /waived its review/);
+	assert.match(String(d?.reason), /no fingerprint/);
+});
+
+test("sent-commit gate: the difference is named from the repository's top folder, whatever folder the push runs in (round 3, T6)", () => {
+	const r = repo();
+	mkdirSync(join(r.dir, "sub"));
+	writeFileSync(join(r.dir, "scratch.ts"), "x\n");
+	const seen: string[] = [];
+	checkFastLanding("cd sub && git push -u origin feat/a", r.dir, { fastAt: () => "the checks pass on it", verifyLine: "x", keyed: (where: string) => (seen.push(where), true) });
+	assert.deepEqual([...new Set(seen)].map((d) => realpathSync(d)), [realpathSync(r.dir)]);
 });

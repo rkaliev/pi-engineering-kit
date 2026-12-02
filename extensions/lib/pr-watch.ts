@@ -3,10 +3,128 @@
  * It imports only Node built-ins and the PR feedback collector.
  */
 
-import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { collectPrState, type FeedbackConfig, type Item, type PrState } from "./pr-feedback.ts";
+import type { ChecksMode, ReviewMode } from "./modes.ts";
 
-export type EventName = "merged" | "closed" | "conflict" | "checks_failed" | "feedback" | "ready" | "blocked";
+/** The gate modes the watcher waits by (lib/modes.ts), and whether the kit reviewer said Yes on the head. */
+export interface WatchModes {
+	checks: ChecksMode;
+	review: ReviewMode;
+	reviewCheck?: string;
+	yesOnHead?: boolean;
+}
+
+/** What the watcher leaves for the hooks: it is watching this PR (`pid`), and the final event it gave for `head`. */
+export interface WatchRecord {
+	pr: number;
+	head: string;
+	event?: EventName;
+	pid: number;
+	at: number;
+	/** The gate modes the watcher decides by (`modesKey`): a watcher run with other modes doesn't speak for the session. */
+	modes?: string;
+}
+
+/** The gate modes as one comparable word: `checks/review/reviewCheck`. */
+export function modesKey(m: { checks: string; review: string; reviewCheck?: string }): string {
+	return `${m.checks}/${m.review}/${m.reviewCheck ?? ""}`;
+}
+
+/** Where watch records live: per repository (its git common dir, so a worktree or subfolder finds them) and PR. */
+function recordFile(repoDir: string, pr: number, root?: string): string | undefined {
+	const r = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: repoDir, encoding: "utf8", timeout: 5000 });
+	if (r.status !== 0) return undefined;
+	let common = r.stdout.trim();
+	try {
+		common = realpathSync(common);
+	} catch {
+		// keep the path git gave
+	}
+	const key = createHash("sha1").update(common).digest("hex");
+	return join(root ?? join(tmpdir(), "eng-kit", "pr-watch"), `${key}-${pr}.json`);
+}
+
+/**
+ * Whether `dir` is a real folder this user owns. Another local user could plant records, or links, in a shared temp
+ * folder: only our own count (as the review and run stores do).
+ */
+function ownDir(dir: string): boolean {
+	try {
+		const st = lstatSync(dir);
+		return st.isDirectory() && (typeof process.getuid !== "function" || st.uid === process.getuid());
+	} catch {
+		return false;
+	}
+}
+
+/** Writes the record (best effort: a watcher never fails for it). */
+export function writeWatchRecord(repoDir: string, rec: WatchRecord, root?: string): void {
+	const file = recordFile(repoDir, rec.pr, root);
+	if (file === undefined) return;
+	try {
+		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+		if (!ownDir(dirname(file))) return;
+		// A fresh name, created only if absent: a link planted at a predictable name is never written through.
+		const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+		writeFileSync(tmp, JSON.stringify(rec), { flag: "wx", mode: 0o600 });
+		renameSync(tmp, file);
+	} catch {
+		// no record: the Stop requirement asks for a watcher again, which errs toward waiting
+	}
+}
+
+export function readWatchRecord(repoDir: string, pr: number, root?: string): WatchRecord | undefined {
+	const file = recordFile(repoDir, pr, root);
+	if (file === undefined || !ownDir(dirname(file))) return undefined;
+	try {
+		const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<WatchRecord>;
+		if (typeof raw.pr !== "number" || typeof raw.head !== "string" || typeof raw.pid !== "number" || typeof raw.at !== "number") return undefined;
+		if (raw.modes !== undefined && typeof raw.modes !== "string") return undefined;
+		return raw as WatchRecord;
+	} catch {
+		return undefined;
+	}
+}
+
+/** A running watcher refreshes its record on every read of the PR; one not refreshed for this long has stopped. */
+export const RECORD_STALE_MS = 5 * 60_000;
+
+/**
+ * Whether a watcher speaks for `head`: one still running (no event yet, a real pid that is alive and a record refreshed
+ * within `RECORD_STALE_MS`), whatever head it last saw, since it follows the PR by number; or one that gave a final
+ * event for `head` itself.
+ */
+export function watchSettled(rec: WatchRecord | undefined, head: string, alive: (pid: number) => boolean, now = Date.now(), modes?: string): boolean {
+	if (rec === undefined) return false;
+	// A watcher waiting by other modes (a repository's own, not the session folder's) may say ready without the review.
+	if (modes !== undefined && rec.modes !== modes) return false;
+	if (rec.event !== undefined) return rec.head === head && TERMINAL.has(rec.event);
+	return Number.isInteger(rec.pid) && rec.pid > 0 && now - rec.at <= RECORD_STALE_MS && alive(rec.pid);
+}
+
+/** Review states that are a reviewer's word on the commit (not PENDING, not DISMISSED). */
+const REVIEWED = new Set(["APPROVED", "CHANGES_REQUESTED", "COMMENTED"]);
+/** Who may give the server review: the repository's people, or a bot (user decision 2026-12-01). */
+const REVIEWERS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+/**
+ * The server review: a review of the head by a repository owner, member or collaborator, or by a bot, who is neither
+ * the PR's author nor the agent's own `gh` login; or a successful check named `reviewCheck` on the head.
+ */
+function serverReviewed(state: PrState, reviewCheck?: string): boolean {
+	const review = (state.reviews ?? []).some(
+		(r) => r.commit === state.head && r.author !== null && r.author !== state.author && r.author !== state.login && REVIEWED.has(r.state) && (r.bot === true || REVIEWERS.has(r.association ?? "")),
+	);
+	const check = reviewCheck !== undefined && (state.checkRuns ?? []).some((c) => c.name === reviewCheck && c.conclusion === "SUCCESS");
+	return review || check;
+}
+
+export type EventName = "merged" | "closed" | "conflict" | "checks_failed" | "feedback" | "review-due" | "ready" | "blocked";
 
 export interface WatchEvent {
 	schemaVersion: 1;
@@ -36,7 +154,7 @@ const TERMINAL = new Set<EventName>(["merged", "closed", "ready", "blocked"]);
  * the head, `feedback` about the set of open items, the terminal events about the PR.
  */
 export function eventId(event: EventName, state: PrState): string {
-	const about = event === "checks_failed" || event === "conflict" ? state.head : event === "feedback" ? state.open.map((i) => i.id).sort().join("\n") : state.url;
+	const about = event === "checks_failed" || event === "conflict" || event === "review-due" ? state.head : event === "feedback" ? state.open.map((i) => i.id).sort().join("\n") : state.url;
 	return createHash("sha256").update(`${event}\n${about ?? ""}`).digest("hex").slice(0, 12);
 }
 
@@ -57,7 +175,7 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
  * rollup of the head's checks is SUCCESS, the checks read all finished and passed, nothing is open, and
  * mergeability is known and clean.
  */
-export function decide(state: PrState, ctx: { acked: string[]; headSeenAt: number; now: number; quietMs: number }): WatchEvent | null {
+export function decide(state: PrState, ctx: { acked: string[]; headSeenAt: number; now: number; quietMs: number; modes?: WatchModes }): WatchEvent | null {
 	const { acked } = ctx;
 	const checks = state.checks;
 	const candidates: Array<[EventName, string]> = [];
@@ -79,6 +197,13 @@ export function decide(state: PrState, ctx: { acked: string[]; headSeenAt: numbe
 	if (checks.total === 0) return event("blocked", state, acked, "no-checks");
 	if (!settled || checks.state !== "SUCCESS" || state.mergeable === "UNKNOWN") return null;
 	if (state.problems.length > 0) return event("blocked", state, acked, `partial: ${state.problems.join("; ")}`);
+	const modes = ctx.modes;
+	// review: server — the PR is ready only once the server reviewed this head.
+	if (modes?.review === "server" && !serverReviewed(state, modes.reviewCheck)) return null;
+	// checks: ci with a local review — CI passed, so it's time for the kit reviewer; ready once it said Yes on the head.
+	if (modes?.checks === "ci" && modes.review === "local" && !modes.yesOnHead) {
+		return acked.includes(eventId("review-due", state)) ? null : event("review-due", state, acked, `every check passed on ${state.head?.slice(0, 7) ?? "the head"}; review it with the kit reviewer`);
+	}
 	return event("ready", state, acked, `${plural(checks.total, "check")} passed on ${state.head?.slice(0, 7) ?? "the head"}, no open review items`);
 }
 
@@ -113,6 +238,11 @@ export async function watch(opts: {
 	quietMs: number;
 	gh?: string;
 	config?: FeedbackConfig;
+	modes?: WatchModes;
+	/** Whether the kit reviewer said Yes on a head (`checks: "ci"` with `review: "local"` asks it for each head). */
+	yesFor?: (head: string | null) => boolean;
+	/** Hears the head being watched on every read of the PR, for the watch record. */
+	onRecord?: (rec: WatchRecord) => void;
 	now?: () => number;
 	sleep?: (ms: number) => Promise<void>;
 }): Promise<WatchEvent> {
@@ -144,13 +274,20 @@ export async function watch(opts: {
 				head = state.head;
 				headSeenAt = now();
 			}
-			const found = decide(state, { acked, headSeenAt, now: now(), quietMs: opts.quietMs });
+			// Refreshed on every read: a record that stops being refreshed is a watcher that stopped.
+			if (head !== null && opts.onRecord) opts.onRecord({ pr: state.pr ?? number ?? 0, head, pid: process.pid, at: now(), modes: modesKey(opts.modes ?? { checks: "local", review: "local" }) });
+			const asksYes = opts.modes?.checks === "ci" && opts.modes.review === "local" && opts.yesFor !== undefined;
+			const modes = asksYes ? { ...opts.modes!, yesOnHead: opts.yesFor!(state.head) } : opts.modes;
+			const found = decide(state, { acked, headSeenAt, now: now(), quietMs: opts.quietMs, modes });
 			if (found) return found;
 		}
 		const left = opts.timeoutMs - (now() - started);
-		if (left <= 0) return blocked(last, acked, "timeout");
+		// Out of time while the server's review is all that is missing: say so.
+		const timeout = () => (opts.modes?.review === "server" && last.checks.pending === 0 && !serverReviewed(last, opts.modes.reviewCheck) ? "no-review" : "timeout");
+		if (left <= 0) return blocked(last, acked, timeout());
 		await sleep(Math.min(wait, left));
-		if (now() - started >= opts.timeoutMs) return blocked(last, acked, "timeout");
+		if (now() - started >= opts.timeoutMs) return blocked(last, acked, timeout());
 		state = read(number);
 	}
 }
+

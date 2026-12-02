@@ -1,6 +1,6 @@
 {
   "packages": [
-    "git:github.com/rkaliev/pi-engineering-kit@v0.44.0",
+    "git:github.com/rkaliev/pi-engineering-kit@v0.45.0",
     "npm:pi-subagents"
   ],
   "defaultThinkingLevel": "medium"

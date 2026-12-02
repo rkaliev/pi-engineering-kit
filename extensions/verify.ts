@@ -12,6 +12,9 @@
  *   the user gets one notice per session instead. The same follow-up carries the approval
  *   gate (an approved design or plan must be committed), the working-docs gate (implemented task
  *   files must be deleted) and the PR feedback gate (unanswered review items on a GitHub PR this prompt touched).
+ * - Under `checks: "ci"` in a trusted `.pi/guard.json` (lib/modes.ts) edits get no follow-up: the guard asks for the
+ *   fast checks before a push instead, and a PR this prompt pushed must have a watcher on its head (`watch_pr`) until
+ *   CI (and, under `review: "server"`, the server review) report.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -22,10 +25,13 @@ import { Type } from "typebox";
 import { readProjectJson } from "./lib/config.ts";
 import { approvalReminder, taskFileReminders, taskFileWarning } from "./lib/approvals.ts";
 import { WORK_DOC_DIRS, workDocsReminder } from "./lib/workdocs.ts";
-import { commandMatches, commandsUnder, owedCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE, type VerifyConfig } from "./lib/commands.ts";
+import { commandMatches, commandsUnder, owedCommands, resolveFastCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE, type VerifyConfig } from "./lib/commands.ts";
 import { canonical } from "./lib/repos.ts";
 import { guardScope } from "./lib/scope.ts";
 import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./lib/pr-feedback.ts";
+import { gitlabUnwatched, mrWatchedAfter } from "./lib/ci.ts";
+import { type Modes, resolveModes } from "./lib/modes.ts";
+import { modesKey, readWatchRecord, watchSettled } from "./lib/pr-watch.ts";
 import { touchedPrs } from "./lib/reviews.ts";
 import { verifyState } from "./lib/verify-state.ts";
 import { callChangesSplit, commitTree, contentKey, ignoredPath, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./lib/worktree.ts";
@@ -50,7 +56,8 @@ interface CheckResult {
 const PR_FEEDBACK_BUDGET_MS = 6000;
 const PR_STATE_SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "pr-state.ts");
 
-export default function verifyExtension(pi: ExtensionAPI) {
+/** `watchRoot`: where the PR watcher keeps its watch records (tests pass their own; lib/pr-watch.ts). */
+export default function verifyExtension(pi: ExtensionAPI, options: { watchRoot?: string } = {}) {
 	let unverified = false;
 	let greenSinceEdit = new Set<string>();
 	let remindedThisPrompt = false;
@@ -86,6 +93,12 @@ export default function verifyExtension(pi: ExtensionAPI) {
 	let prFeedbackNoted: string | undefined;
 	/** The content key (lib/worktree.ts `contentKey`) of the tree the state last turned verified on; edits back to it are verified. */
 	let verifiedKey: string | undefined;
+	/** The content key with the fast commands (lib/modes.ts) of the tree they last all passed on in one call. */
+	let fastKey: string | undefined;
+	/** The PR heads without a watcher the agent was last sent back for, this prompt. */
+	let prWatchAsked: string | undefined;
+	/** The repositories whose pipeline this prompt watched (`glab ci status --live`) after its last push there. */
+	let mrWatched: string[] = [];
 
 	const setStatus = (ctx: ExtensionContext) => {
 		if (ctx.hasUI) ctx.ui.setStatus("verify", unverified ? "verify: unverified edits" : undefined);
@@ -96,6 +109,7 @@ export default function verifyExtension(pi: ExtensionAPI) {
 	 * `keyTree` (the fingerprint this handler just took, absent when the call changed files itself) gives the content key.
 	 */
 	const markGreen = (commands: string[], all: string[], ctx: ExtensionContext, keyTree?: Tree) => {
+		keyFast(commands, all, ctx, keyTree);
 		for (const c of commands) greenSinceEdit.add(c);
 		if (all.length > 0 && all.every((c) => greenSinceEdit.has(c))) {
 			// Also when already verified (a new session starts so), if this call ran every check: it proves this content,
@@ -105,6 +119,16 @@ export default function verifyExtension(pi: ExtensionAPI) {
 			edited = [];
 		}
 		setStatus(ctx);
+	};
+
+	/** When `passed` covers every fast command, `keyTree`'s content key with them is the fast tier's (checks: "ci"). */
+	const keyFast = (passed: string[], all: string[], ctx: ExtensionContext, keyTree?: Tree) => {
+		// Only checks: ci reads the fast key: elsewhere it would be a second hash of the same tree on every green run. A
+		// verify.json that lists `fast` keys it too, for a guard judging by another folder's modes (a subagent's checkout).
+		if (sessionModes(ctx).checks !== "ci" && readProjectJson<VerifyConfig>(ctx.cwd, "verify").fast === undefined) return;
+		const { fast } = resolveFastCommands(ctx.cwd, all);
+		if (fast.length === 0 || !fast.every((c) => passed.includes(c)) || !keyTree || gitOff) return;
+		fastKey = contentKey(ctx.cwd, keyTree, fast, { ignore: resolveIgnore(ctx.cwd) });
 	};
 
 	/**
@@ -121,7 +145,7 @@ export default function verifyExtension(pi: ExtensionAPI) {
 		if (!fresh && now && tree) {
 			const left = Object.keys(tree.files).filter((p) => !Object.hasOwn(now.files, p));
 			if (left.length > 0 && !keyCoversAll(ctx.cwd, now, left, undefined, true)) {
-				verifiedKey = undefined;
+				verifiedKey = fastKey = undefined;
 				return undefined;
 			}
 		}
@@ -133,19 +157,30 @@ export default function verifyExtension(pi: ExtensionAPI) {
 		return now;
 	};
 	verifyState.creditByContent = (ctx) => creditByContent(ctx);
-	verifyState.verifiedAt = (ctx, where, sha) => {
-		const { commands, error } = resolveVerifyCommands(ctx.cwd);
-		if (error || commands.length === 0) return { cannot: "no verification commands can be read here" };
+	/** Whether `key` is the content key of commit `sha` (in `where`'s repository) with `commands`; else `run`, or `cannot`. */
+	const contentAt = (ctx: ExtensionContext, where: string, sha: string, commands: string[], key: string | undefined, run: string): true | string | { cannot: string } => {
 		if (gitOff) return { cannot: "the working tree isn't fingerprinted in this session" };
-		const run = "the checks pass on it: run the run_verification tool";
-		if (verifiedKey === undefined) return run;
+		if (key === undefined) return run;
 		const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: where, encoding: "utf8", timeout: 5000 });
 		const repo = top.status === 0 ? relative(canonical(ctx.cwd), canonical(top.stdout.trim())) : undefined;
 		const now = treeFingerprint(ctx.cwd, resolveIgnore(ctx.cwd), {}, { skip: [...slowParts], previous: tree });
 		const commit = repo === undefined || repo.startsWith("..") ? undefined : commitTree(now, repo, sha);
 		if (commit === undefined) return { cannot: "the commit's repository isn't fingerprinted in this session" };
-		return contentKey(ctx.cwd, commit, commands, { ignore: resolveIgnore(ctx.cwd) }) === verifiedKey ? true : run;
+		return contentKey(ctx.cwd, commit, commands, { ignore: resolveIgnore(ctx.cwd) }) === key ? true : run;
 	};
+	verifyState.verifiedAt = (ctx, where, sha) => {
+		const { commands, error } = resolveVerifyCommands(ctx.cwd);
+		if (error || commands.length === 0) return { cannot: "no verification commands can be read here" };
+		return contentAt(ctx, where, sha, commands, verifiedKey, "the checks pass on it: run the run_verification tool");
+	};
+	verifyState.sentAt = (ctx, where, sha, ci) => {
+		const { commands, error } = resolveVerifyCommands(ctx.cwd);
+		if (error) return { cannot: `the verification commands can't be read (${error})` };
+		if (commands.length === 0) return true;
+		if (!ci) return contentAt(ctx, where, sha, commands, verifiedKey, "the checks pass on it");
+		return contentAt(ctx, where, sha, resolveFastCommands(ctx.cwd, commands).fast, fastKey, "the fast checks pass on it");
+	};
+	verifyState.owed = (commands) => (unverified ? commands.filter((c) => !greenSinceEdit.has(c)) : []);
 
 
 	/**
@@ -211,7 +246,7 @@ export default function verifyExtension(pi: ExtensionAPI) {
 		// longer sees.
 		if (verifiedKey !== undefined && before !== undefined) {
 			const left = now === undefined ? undefined : Object.keys(before.files).filter((p) => !Object.hasOwn(now.files, p));
-			if (left === undefined || (left.length > 0 && !keyCoversAll(cwd, now!, left, undefined, true))) verifiedKey = undefined;
+			if (left === undefined || (left.length > 0 && !keyCoversAll(cwd, now!, left, undefined, true))) verifiedKey = fastKey = undefined;
 		}
 		if (callId !== undefined) {
 			pending.delete(callId);
@@ -282,7 +317,7 @@ export default function verifyExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		unverified = verifyState.unverified = false;
 		greenSinceEdit = new Set();
-		verifiedKey = undefined;
+		verifiedKey = fastKey = undefined;
 		remindedThisPrompt = false;
 		approvalRemindedThisPrompt = false;
 		workDocsRemindedThisPrompt = false;
@@ -310,6 +345,8 @@ export default function verifyExtension(pi: ExtensionAPI) {
 		approvalRemindedThisPrompt = false;
 		workDocsRemindedThisPrompt = false;
 		prTouched = [];
+		prWatchAsked = undefined;
+		mrWatched = [];
 		// A follow-up whose turn never ran (an aborted run) must not skip this prompt's check.
 		followedUp = false;
 	};
@@ -354,7 +391,7 @@ export default function verifyExtension(pi: ExtensionAPI) {
 			const { fresh } = track(ctx);
 			// An edit the content key can't read (a gitignored file, one through a symlink, skip-worktree) could be undone
 			// unseen: content counts as verified again only after the next green run.
-			if (!(certain && fresh && keyCovers(ctx.cwd, fresh, label))) verifiedKey = undefined;
+			if (!(certain && fresh && keyCovers(ctx.cwd, fresh, label))) verifiedKey = fastKey = undefined;
 			return undefined;
 		}
 		if (event.toolName === "subagent") {
@@ -365,7 +402,9 @@ export default function verifyExtension(pi: ExtensionAPI) {
 			const shell = String(event.input.command ?? "");
 			if (!event.isError) {
 				// The gate checks at most MAX_CHECKED branches; later ones in the prompt aren't kept.
-				for (const t of touchedPrs(shell, ctx.cwd)) {
+				const touched = touchedPrs(shell, ctx.cwd);
+				mrWatched = mrWatchedAfter(shell, ctx.cwd, touched, mrWatched) ?? mrWatched;
+				for (const t of touched) {
 					if (prTouched.length < MAX_CHECKED && !prTouched.some((k) => k.dir === t.dir && k.branch === t.branch)) prTouched.push(t);
 				}
 			}
@@ -379,7 +418,7 @@ export default function verifyExtension(pi: ExtensionAPI) {
 			if (unverified && ran.length > 0) {
 				if (event.isError) for (const c of ran) greenSinceEdit.delete(c);
 				else markGreen(ran, commands, ctx, own.exact.length + own.guessed.length > 0 ? undefined : fresh);
-			}
+			} else if (ran.length > 0 && !event.isError) keyFast(ran, commands, ctx, own.exact.length + own.guessed.length > 0 ? undefined : fresh);
 			// A check's own changes (a formatter, `lint --fix`) are off the count for the checks that ran, not for the others.
 			if (own.exact.length + own.guessed.length > 0) markEdited(own.exact, ctx, own.guessed, ran);
 		}
@@ -397,8 +436,10 @@ export default function verifyExtension(pi: ExtensionAPI) {
 		// gate's own follow-up judges the edits made while answering it. Without a UI no one sees a notice, so edits keep
 		// getting the follow-up once per prompt (a user message or a PR watcher wake), as before.
 		const followed = parts.length;
-		if (unverified && answering) judged = editCount;
-		else if (unverified && ctx.hasUI && judged === editCount) {
+		// Under checks: ci the guard asks for the fast checks before a push instead; CI runs the rest.
+		const owing = unverified && sessionModes(ctx).checks !== "ci";
+		if (owing && answering) judged = editCount;
+		else if (owing && ctx.hasUI && judged === editCount) {
 			const { commands, error } = resolveVerifyCommands(ctx.cwd);
 			if (commands.length > 0 && !error && noted !== editCount) {
 				noted = editCount;
@@ -408,7 +449,7 @@ export default function verifyExtension(pi: ExtensionAPI) {
 				notified = true;
 				if (ctx.hasUI) ctx.ui.notify(error ? `Verify gate: edits weren't checked because the verification commands can't be read: ${error}` : 'Verify gate: no verification commands found, so edits in this session weren\'t checked. Run /kit-init or add .pi/verify.json ({"commands": ["npm test"]}).', "warning");
 			}
-		} else if (unverified && !remindedThisPrompt) {
+		} else if (owing && !remindedThisPrompt) {
 			judged = editCount;
 			const { commands, error } = resolveVerifyCommands(ctx.cwd);
 			if (error) {
@@ -478,22 +519,46 @@ export default function verifyExtension(pi: ExtensionAPI) {
 	const prFeedbackGate = (ctx: ExtensionContext): string | undefined => {
 		const trusted = ctx.isProjectTrusted();
 		const config = feedbackConfig(trusted ? readProjectJson<{ prFeedback: unknown }>(ctx.cwd, "guard").prFeedback : undefined);
-		if (!config.enabled) return undefined;
+		const modes = sessionModes(ctx);
+		// checks: ci or review: server: the agent waits for CI and the review before it calls the work done.
+		const mustWatch = modes.checks === "ci" || modes.review === "server";
+		if (!config.enabled && !mustWatch) return undefined;
 		// Untrusted, the recheck skips the project's ignore rules too, so it lists what the gate counted.
 		const recheck = (t: { dir: string; branch: string }) => `node "${PR_STATE_SCRIPT}" --repo "${t.dir}" --branch "${t.branch}"${trusted ? "" : " --no-config"}`;
 		const found = checkFeedback(prTouched, { deadline: Date.now() + PR_FEEDBACK_BUDGET_MS, config, recheck });
-		const notes = [...found.errors, ...found.partial];
-		let reason: string | undefined;
-		if (found.hash !== undefined && found.hash !== prFeedbackSent) {
+		const notes = config.enabled ? [...found.errors, ...found.partial] : [];
+		const reasons: string[] = [];
+		if (config.enabled && found.hash !== undefined && found.hash !== prFeedbackSent) {
 			prFeedbackSent = found.hash;
-			reason = found.reason;
-		} else if (found.hash !== undefined) notes.push(...found.notReady);
+			reasons.push(found.reason!);
+		} else if (config.enabled && found.hash !== undefined) notes.push(...found.notReady);
+		if (mustWatch) {
+			// Without the feedback gate's notices, facts the watch requirement couldn't collect are still the user's to know.
+			if (!config.enabled) notes.push(...found.errors.map((e) => `PR watch not checked: ${e}`));
+			const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, options.watchRoot), p.head, alive, Date.now(), modesKey(modes)));
+			// A GitLab repository with a `.gitlab-ci.yml`: the prompt's pushes there (not to the base) need `glab ci status --live` after them.
+			const mrs = gitlabUnwatched(prTouched, mrWatched);
+			const key = [...unwatched.map((p) => `${p.pr}@${p.head}`), ...mrs.map((m) => `mr:${m.dir}@${m.branch ?? ""}`)].sort().join(",");
+			// Once per set of unwatched heads in a prompt: the same set again is a note for the user.
+			if ((unwatched.length > 0 || mrs.length > 0) && key !== prWatchAsked) {
+				prWatchAsked = key;
+				if (unwatched.length > 0) {
+					const until = `CI${modes.review === "server" ? " and the server review" : ""} report on the head`;
+					const calls = unwatched.map((p) => `PR #${p.pr} (head ${p.head!.slice(0, 7)}): the watch_pr tool with repo: ${JSON.stringify(relative(ctx.cwd, p.dir) || ".")} and pr: ${p.pr}`).join("; ");
+					reasons.push(`PR watch: these PRs must be followed until ${until}. ${calls}. Call it and end your turn; its event brings you back. Handle it as git-workflow ("After a push") says.`);
+				}
+				if (mrs.length > 0) {
+					const where = mrs.map((m) => `${m.branch ?? "the branch"} in ${relative(ctx.cwd, m.dir) || "."}`).join(", ");
+					reasons.push(`MR watch: the pipeline of ${where} must be followed until it reports. Run \`glab ci status --live\` in that repository (it waits until the pipeline ends) and report its result.`);
+				}
+			} else if (unwatched.length > 0 || mrs.length > 0) notes.push(`PR watch: ${[...unwatched.map((p) => `PR #${p.pr}`), ...mrs.map((m) => `${m.branch ?? "a branch"} in ${relative(ctx.cwd, m.dir) || "."}`)].join(", ")} has no watcher on its head.`);
+		}
 		const text = notes.join("\n");
 		if (text && text !== prFeedbackNoted) {
 			prFeedbackNoted = text;
-			if (ctx.hasUI) for (const n of notes) ctx.ui.notify(`PR feedback gate: ${n}`, "warning");
+			if (ctx.hasUI) for (const n of notes) ctx.ui.notify(/^(PR|MR) watch/.test(n) ? n : `PR feedback gate: ${n}`, "warning");
 		}
-		return reason;
+		return reasons.length > 0 ? reasons.join("\n\n") : undefined;
 	};
 
 	pi.registerTool({
@@ -555,6 +620,22 @@ function countsAsEdit(path: string, cwd: string): boolean {
 	const rel = relative(cwd, resolve(cwd, path));
 	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return false;
 	return !ignoredPath(cwd, rel, resolveIgnore(cwd));
+}
+
+/** The gate modes of the session folder's `.pi/guard.json`; "local" in an untrusted project, as the guard reads them. */
+function sessionModes(ctx: ExtensionContext): Modes {
+	if (!ctx.isProjectTrusted()) return resolveModes({});
+	return resolveModes(readProjectJson<Record<string, unknown>>(ctx.cwd, "guard"));
+}
+
+/** Whether process `pid` is running. */
+function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /** A root's own task-file folders: `workDocs` from its `.pi/guard.json` in a trusted project, else undefined. */

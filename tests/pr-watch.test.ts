@@ -1,11 +1,13 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Item, PrState } from "../extensions/lib/pr-feedback.ts";
-import { decide, eventId, watch } from "../extensions/lib/pr-watch.ts";
+import { decide, eventId, modesKey, readWatchRecord, watch, watchSettled, writeWatchRecord } from "../extensions/lib/pr-watch.ts";
+import { gitlabUnwatched } from "../extensions/lib/ci.ts";
+import { projectModes } from "../extensions/lib/pr-feedback.ts";
 
 const QUIET = 120_000;
 const item = (id: string): Item => ({ id, kind: "thread", author: "bob", url: `https://x/${id}`, excerpt: "rename this" });
@@ -176,7 +178,7 @@ function rollup(contexts: Array<Record<string, unknown>>): string {
 }
 
 /** One gh reply that serves both the branch lookup and the PR's own query. */
-function pull(parts: { head?: string; state?: string; mergeable?: string; contexts?: Array<Record<string, unknown>>; thread?: boolean } = {}): Reply {
+function pull(parts: { head?: string; state?: string; mergeable?: string; contexts?: Array<Record<string, unknown>>; thread?: boolean; reviewedBy?: string } = {}): Reply {
 	const contexts = parts.contexts ?? [{ __typename: "CheckRun", name: "test", conclusion: "SUCCESS" }];
 	const node = {
 		number: 48,
@@ -189,7 +191,10 @@ function pull(parts: { head?: string; state?: string; mergeable?: string; contex
 		reviewThreads: parts.thread
 			? { totalCount: 1, nodes: [{ id: "T1", isResolved: false, path: "a.ts", line: 3, comments: { totalCount: 1, nodes: [{ id: "C1", author: { login: "bob", __typename: "User" }, body: "Rename this.", url: "https://x/C1", createdAt: "2026-11-18T10:00:00Z" }] } }] }
 			: { totalCount: 0, nodes: [] },
-		reviews: { totalCount: 0, nodes: [] },
+		author: { login: "me" },
+		reviews: parts.reviewedBy
+			? { totalCount: 1, nodes: [{ id: "R1", state: "COMMENTED", body: "", url: "https://x/R1", submittedAt: "2026-12-01T10:00:00Z", authorAssociation: "MEMBER", author: { login: parts.reviewedBy, __typename: "User" }, commit: { oid: parts.head ?? "aaa111" } }] }
+			: { totalCount: 0, nodes: [] },
 		latestOpinionatedReviews: { totalCount: 0, nodes: [] },
 		comments: { totalCount: 0, nodes: [] },
 	};
@@ -203,7 +208,7 @@ const transient: Reply = { code: 1, stderr: "HTTP 502: Bad Gateway" };
  * Runs `watch` on `replies` with a fake clock; returns the event, the sleeps and the clock at the end. Started by
  * branch, the first reply also answers the branch lookup (one more gh call), so it is given twice.
  */
-async function run(replies: Reply[], opts: { number?: number; timeoutMs?: number; intervalMs?: number } = {}) {
+async function run(replies: Reply[], opts: { number?: number; timeoutMs?: number; intervalMs?: number; modes?: Parameters<typeof watch>[0]["modes"] } = {}) {
 	const fake = fakeGhSequence(opts.number === undefined ? [replies[0]!, ...replies] : replies);
 	let clock = 0;
 	const sleeps: number[] = [];
@@ -216,6 +221,7 @@ async function run(replies: Reply[], opts: { number?: number; timeoutMs?: number
 		quietMs: QUIET,
 		gh: fake.gh,
 		config: {},
+		modes: opts.modes,
 		now: () => clock,
 		sleep: async (ms) => {
 			sleeps.push(ms);
@@ -293,4 +299,259 @@ test("pr-watch CLI: --ack with two ids suppresses both", () => {
 	assert.equal(second.event?.event, "feedback");
 	const third = cli(fake, "--pr", "48", "--no-config", "--ack", second.event?.ack ?? "", "--timeout", "1", "--interval", "1");
 	assert.deepEqual([third.code, third.event?.event, third.event?.reason], [0, "blocked", "timeout"]);
+});
+
+// ---- Gate modes: the server review, review-due, the watch record ----
+
+const SERVER = { checks: "local" as const, review: "server" as const };
+/** `decide` past the quiet period, with gate modes. */
+const settled = (s: PrState, modes: Parameters<typeof decide>[1]["modes"], acked: string[] = []) => decide(s, { acked, headSeenAt: 0, now: QUIET, quietMs: QUIET, modes });
+
+test("review: server waits for a review by someone other than the PR's author on the head", () => {
+	const base = { author: "me", checkRuns: [] };
+	assert.equal(settled(snap({ ...base, reviews: [] }), SERVER), null, "no review yet");
+	assert.equal(settled(snap({ ...base, reviews: [{ author: "bob", commit: "old999", state: "APPROVED" }] }), SERVER), null, "a review of an older commit");
+	assert.equal(settled(snap({ ...base, reviews: [{ author: "me", commit: "abc123", state: "COMMENTED" }] }), SERVER), null, "the author's own review");
+	assert.equal(settled(snap({ ...base, reviews: [{ author: "bob", commit: "abc123", state: "COMMENTED", association: "MEMBER" }] }), SERVER)?.event, "ready");
+	assert.equal(settled(snap({ ...base, reviews: [] }), { checks: "local", review: "local" })?.event, "ready", "review: local doesn't wait");
+	assert.equal(settled(snap({ ...base, reviews: [] }), undefined)?.event, "ready", "no modes: as before");
+});
+
+test("review: server also counts a successful check named reviewCheck", () => {
+	const modes = { ...SERVER, reviewCheck: "AI review" };
+	const run = (conclusion: string) => settled(snap({ author: "me", reviews: [], checkRuns: [{ name: "AI review", conclusion }] }), modes);
+	assert.equal(run("SUCCESS")?.event, "ready");
+	assert.equal(run("NEUTRAL"), null);
+	assert.equal(run("SKIPPED"), null);
+	assert.equal(settled(snap({ author: "me", reviews: [], checkRuns: [{ name: "other", conclusion: "SUCCESS" }] }), modes), null, "another check's name");
+});
+
+test("checks: ci with review: local says review-due once per head, and ready only with a Yes on the head", () => {
+	const s = snap({ author: "me", reviews: [], checkRuns: [] });
+	const due = settled(s, { checks: "ci", review: "local", yesOnHead: false });
+	assert.equal(due?.event, "review-due");
+	assert.equal(settled(s, { checks: "ci", review: "local", yesOnHead: false }, [eventId("review-due", s)]), null, "acked: keep waiting");
+	assert.notEqual(eventId("review-due", s), eventId("review-due", snap({ head: "def456" })), "per head");
+	assert.equal(settled(s, { checks: "ci", review: "local", yesOnHead: true })?.event, "ready");
+});
+
+test("watch: review: server with no review ends in blocked: no-review at the timeout", async () => {
+	const r = await run([pull(), pull(), pull(), pull()], { timeoutMs: 90_000, intervalMs: 30_000, modes: SERVER });
+	assert.deepEqual([r.event.event, r.event.reason], ["blocked", "no-review"]);
+});
+
+test("watch records: written, read back, and settled only for the head they name", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-record-"));
+	made.push(repo);
+	spawnSync("git", ["init", "-q"], { cwd: repo });
+	const root = mkdtempSync(join(tmpdir(), "watch-records-"));
+	made.push(root);
+	assert.equal(readWatchRecord(repo, 7, root), undefined);
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, root);
+	mkdirSync(join(repo, "sub"));
+	assert.deepEqual(readWatchRecord(join(repo, "sub"), 7, root), { pr: 7, head: "abc123", pid: 4242, at: 1 }, "found from a subfolder of the repository");
+	const alive = (pid: number) => pid === 4242;
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: Date.now() }, "abc123", alive), true, "a live watcher");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1 }, "abc123", alive), false, "a dead watcher with no event");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1, event: "ready" }, "abc123", alive), true, "a final event for the head");
+	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 1, at: 1, event: "ready" }, "abc123", alive), false, "an older head");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 1, at: 1, event: "feedback" }, "abc123", alive), false, "not a final event");
+	assert.equal(watchSettled(undefined, "abc123", alive), false);
+});
+
+test("watch: yesFor is asked for each head, and onRecord hears the head being watched", async () => {
+	const asked: Array<string | null> = [];
+	const heads: string[] = [];
+	const fake = fakeGhSequence([pull({ head: "aaa111" }), pull({ head: "aaa111" }), pull({ head: "bbb222" })]);
+	let clock = 0;
+	const event = await watch({
+		dir: fake.dir, branch: "feat/x", timeoutMs: 3_600_000, intervalMs: 30_000, quietMs: 0, gh: fake.gh, config: {},
+		modes: { checks: "ci", review: "local" },
+		yesFor: (head) => (asked.push(head), head === "bbb222"),
+		onRecord: (rec) => heads.push(rec.head),
+		now: () => clock,
+		sleep: async (ms) => { clock += ms; },
+	});
+	assert.equal(event.event, "review-due", "aaa111 has no Yes");
+	assert.deepEqual(asked, ["aaa111"]);
+	assert.deepEqual(heads, ["aaa111"]);
+});
+
+test("pr-watch script: reads the gate modes, prints no-review at its timeout, and leaves a record for the head", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-script-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "feat/x"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	mkdirSync(join(repo, ".pi"));
+	writeFileSync(join(repo, ".pi", "guard.json"), JSON.stringify({ review: "server" }));
+	const tmp = mkdtempSync(join(tmpdir(), "watch-tmp-"));
+	made.push(tmp);
+	const script = resolve(import.meta.dirname, "..", "scripts", "pr-watch.ts");
+	const runScript = (reply: Reply) => {
+		const fake = fakeGhSequence([reply]);
+		const r = spawnSync(process.execPath, [script, "--repo", repo, "--pr", "48", "--timeout", "0.3", "--interval", "0.05", "--quiet", "0.001"], { encoding: "utf8", env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, TMPDIR: tmp } });
+		return JSON.parse(r.stdout) as { event: string; reason: string; head: string };
+	};
+	const waiting = runScript(pull({ head: "aaa111" }));
+	assert.deepEqual([waiting.event, waiting.reason], ["blocked", "no-review"]);
+	const record = readWatchRecord(repo, 48, join(tmp, "eng-kit", "pr-watch"));
+	assert.equal(record?.head, "aaa111");
+	assert.equal(record?.event, "blocked");
+	assert.equal(runScript(pull({ head: "aaa111", reviewedBy: "bob" })).event, "ready");
+});
+
+
+// ---- Round 1 fixes (0.45.0) ----
+
+test("review: server counts a member's, collaborator's or bot's review of the head; not a stranger's, a dismissed one or the agent's own", () => {
+	const base = { author: "me", login: "agent", checkRuns: [] };
+	const by = (r: Record<string, unknown>) => settled(snap({ ...base, reviews: [{ author: "bob", commit: "abc123", state: "COMMENTED", association: "MEMBER", bot: false, ...r }] }), SERVER)?.event ?? null;
+	assert.equal(by({}), "ready");
+	assert.equal(by({ state: "APPROVED", association: "OWNER" }), "ready");
+	assert.equal(by({ state: "CHANGES_REQUESTED", association: "COLLABORATOR" }), "ready");
+	assert.equal(by({ association: "NONE" }), null, "a drive-by review on a public repository");
+	assert.equal(by({ association: "CONTRIBUTOR" }), null);
+	assert.equal(by({ association: "NONE", bot: true }), "ready", "a review bot");
+	assert.equal(by({ state: "DISMISSED" }), null);
+	assert.equal(by({ author: "agent" }), null, "the agent's own gh login");
+});
+
+test("watch records: a live watcher counts for any head; a stale or pid-less record doesn't", () => {
+	const now = 10_000_000;
+	const alive = (pid: number) => pid === 4242;
+	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 4242, at: now }, "abc123", alive, now), true, "it follows the PR by number and will see the new head");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: now - 6 * 60_000 }, "abc123", alive, now), false, "not refreshed for over 5 minutes: the pid may be another process now");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 0, at: now }, "abc123", () => true, now), false, "kill(0) succeeds for any process group");
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: -1, at: now }, "abc123", () => true, now), false);
+	assert.equal(watchSettled({ pr: 7, head: "old999", pid: 1, at: now, event: "ready" }, "abc123", alive, now), false, "a final event speaks only for its head");
+});
+
+test("watch records: a symlink planted at the record's name is replaced, not followed", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-link-"));
+	made.push(repo);
+	spawnSync("git", ["init", "-q"], { cwd: repo });
+	const root = mkdtempSync(join(tmpdir(), "watch-link-records-"));
+	made.push(root);
+	const victim = join(repo, "victim.txt");
+	writeFileSync(victim, "keep\n");
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, root);
+	const file = readdirSync(root).find((n) => n.endsWith("-7.json"))!;
+	rmSync(join(root, file));
+	symlinkSync(victim, join(root, file));
+	writeWatchRecord(repo, { pr: 7, head: "def456", pid: 4242, at: 2 }, root);
+	assert.equal(readFileSync(victim, "utf8"), "keep\n");
+	assert.equal(readWatchRecord(repo, 7, root)?.head, "def456");
+});
+
+test("watch: onRecord refreshes the record on every read, not only on a new head", async () => {
+	const heard: number[] = [];
+	const fake = fakeGhSequence([pull({ head: "aaa111" }), pull({ head: "aaa111" }), pull({ head: "aaa111" })]);
+	let clock = 0;
+	await watch({
+		dir: fake.dir, branch: "feat/x", timeoutMs: 90_000, intervalMs: 30_000, quietMs: 3_600_000, gh: fake.gh, config: {},
+		onRecord: (rec) => heard.push(rec.at),
+		now: () => clock,
+		sleep: async (ms) => { clock += ms; },
+	});
+	assert.ok(heard.length >= 3, `heard ${heard.length} times`);
+});
+
+test("projectModes: the edition's own file in the repository's main checkout; never a parent folder's", () => {
+	const ws = mkdtempSync(join(tmpdir(), "modes-ws-"));
+	made.push(ws);
+	mkdirSync(join(ws, ".claude"));
+	writeFileSync(join(ws, ".claude", "guard.json"), JSON.stringify({ review: "server" }));
+	const repo = join(ws, "a");
+	mkdirSync(repo);
+	for (const args of [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	assert.equal(projectModes(repo, ".claude").review, "local", "the parent folder's file is the session's business: it passes the modes");
+	mkdirSync(join(repo, ".claude"));
+	mkdirSync(join(repo, ".pi"));
+	writeFileSync(join(repo, ".claude", "guard.json"), JSON.stringify({ checks: "ci" }));
+	writeFileSync(join(repo, ".pi", "guard.json"), JSON.stringify({ review: "server" }));
+	assert.deepEqual([projectModes(repo, ".claude").checks, projectModes(repo, ".claude").review], ["ci", "local"]);
+	assert.deepEqual([projectModes(repo, ".pi").checks, projectModes(repo, ".pi").review], ["local", "server"]);
+	spawnSync("git", ["worktree", "add", "-q", join(repo, ".worktrees", "b"), "-b", "b"], { cwd: repo });
+	assert.equal(projectModes(join(repo, ".worktrees", "b"), ".claude").checks, "ci", "a worktree reads its main checkout's file");
+});
+
+test("pr-watch script: --checks, --review and --review-check override the project's file", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-modes-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "feat/x"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	mkdirSync(join(repo, ".pi"));
+	writeFileSync(join(repo, ".pi", "guard.json"), JSON.stringify({ review: "server" }));
+	const tmp = mkdtempSync(join(tmpdir(), "watch-modes-tmp-"));
+	made.push(tmp);
+	const script = resolve(import.meta.dirname, "..", "scripts", "pr-watch.ts");
+	const fake = fakeGhSequence([pull({ head: "aaa111" })]);
+	const r = spawnSync(process.execPath, [script, "--repo", repo, "--pr", "48", "--timeout", "0.3", "--interval", "0.05", "--quiet", "0.001", "--checks", "local", "--review", "local"], { encoding: "utf8", env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, TMPDIR: tmp } });
+	assert.equal((JSON.parse(r.stdout) as { event: string }).event, "ready", "the session's review: local, not the file's server");
+});
+
+test("watch records: a record of a watcher with other gate modes doesn't speak for the session (round 2, Q1)", () => {
+	const now = 10_000_000;
+	const alive = () => true;
+	const rec = { pr: 7, head: "abc123", pid: 4242, at: now, modes: "local/local/" };
+	assert.equal(watchSettled(rec, "abc123", alive, now, "local/local/"), true);
+	assert.equal(watchSettled(rec, "abc123", alive, now, "local/server/"), false);
+	assert.equal(watchSettled({ ...rec, event: "ready" as const }, "abc123", alive, now, "ci/local/"), false);
+	assert.equal(watchSettled({ pr: 7, head: "abc123", pid: 4242, at: now }, "abc123", alive, now, "ci/local/"), false, "a record that names no modes");
+	assert.equal(modesKey({ checks: "ci", review: "server", reviewCheck: "AI review" }), "ci/server/AI review");
+});
+
+test("watch records: a records folder that is a link is neither written nor read (round 2, Q9)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-own-"));
+	made.push(repo);
+	spawnSync("git", ["init", "-q"], { cwd: repo });
+	const real = mkdtempSync(join(tmpdir(), "watch-own-real-"));
+	made.push(real);
+	const link = join(mkdtempSync(join(tmpdir(), "watch-own-link-")), "records");
+	made.push(dirname(link));
+	symlinkSync(real, link);
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, link);
+	assert.deepEqual(readdirSync(real), [], "nothing written through the link");
+	// The record's own name, as a write to a real folder gives it.
+	const named = mkdtempSync(join(tmpdir(), "watch-own-named-"));
+	made.push(named);
+	writeWatchRecord(repo, { pr: 7, head: "abc123", pid: 4242, at: 1 }, named);
+	const file = readdirSync(named).find((n) => n.endsWith("-7.json"))!;
+	writeFileSync(join(real, file), JSON.stringify({ pr: 7, head: "abc123", event: "ready", pid: 1, at: 1 }));
+	assert.equal(readWatchRecord(repo, 7, link), undefined, "a planted record behind a link isn't read");
+});
+
+test("pr-watch script: with --pr it leaves a no-event record before its first read (round 2, Q10)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "watch-start-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "feat/x"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]]) spawnSync("git", args, { cwd: repo });
+	const tmp = mkdtempSync(join(tmpdir(), "watch-start-tmp-"));
+	made.push(tmp);
+	const script = resolve(import.meta.dirname, "..", "scripts", "pr-watch.ts");
+	// A gh that hangs: the first read never finishes before the script is killed.
+	const dir = mkdtempSync(join(tmpdir(), "watch-start-gh-"));
+	made.push(dir);
+	writeFileSync(join(dir, "gh"), "#!/bin/sh\nsleep 30\n");
+	chmodSync(join(dir, "gh"), 0o755);
+	spawnSync(process.execPath, [script, "--repo", repo, "--pr", "48", "--checks", "ci", "--review", "local"], { encoding: "utf8", timeout: 1500, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TMPDIR: tmp } });
+	const record = readWatchRecord(repo, 48, join(tmp, "eng-kit", "pr-watch"));
+	assert.equal(record?.event, undefined);
+	assert.equal(record?.modes, "ci/local/");
+});
+
+test("gitlabUnwatched: any .gitlab-ci.yml counts; a push to the base doesn't need the watch (round 2, Q3)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "gitlab-any-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"], ["remote", "add", "origin", "git@gitlab.example.com:o/r.git"]]) spawnSync("git", args, { cwd: repo });
+	writeFileSync(join(repo, ".gitlab-ci.yml"), "test:\n  script:\n    - npm test\n");
+	assert.equal(gitlabUnwatched([{ dir: repo, branch: "feat/x" }], []).length, 1, "branch pipelines count too");
+	assert.equal(gitlabUnwatched([{ dir: repo, branch: "main" }], []).length, 0, "the base");
+});
+
+test("gitlabUnwatched: a push without a branch counts by the checkout's branch (round 3, T5)", () => {
+	const repo = mkdtempSync(join(tmpdir(), "gitlab-plain-"));
+	made.push(repo);
+	for (const args of [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"], ["remote", "add", "origin", "git@gitlab.example.com:o/r.git"]]) spawnSync("git", args, { cwd: repo });
+	writeFileSync(join(repo, ".gitlab-ci.yml"), "test:\n  script:\n    - npm test\n");
+	assert.equal(gitlabUnwatched([{ dir: repo }], []).length, 0, "a plain push on the base");
+	spawnSync("git", ["switch", "-qc", "feat/x"], { cwd: repo });
+	assert.equal(gitlabUnwatched([{ dir: repo }], []).length, 1);
 });

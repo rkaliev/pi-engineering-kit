@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -114,4 +114,53 @@ test("watch_pr: an untrusted project's prFeedback rules are not applied (R8)", a
 	await call(trusted);
 	await until(() => trusted.sent.length > 0);
 	assert.doesNotMatch(trusted.sent[0]?.message.content, /--no-config/);
+});
+
+/** A watcher that writes its arguments to `file`, then prints a ready event after `ms`. */
+const recording = (file: string, ms = 0) => `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(file)}, JSON.stringify(process.argv.slice(2)));\nsetTimeout(() => console.log(JSON.stringify({ schemaVersion: 1, event: "ready", reason: "x" })), ${ms});`;
+
+test("watch_pr: follows a PR in a repository of the session folder, with the session's gate modes", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pr-watch-tool-ws-"));
+	made.push(dir);
+	mkdirSync(join(dir, "a"));
+	mkdirSync(join(dir, ".pi"));
+	writeFileSync(join(dir, ".pi", "guard.json"), JSON.stringify({ checks: "ci", reviewCheck: "AI review" }));
+	const out = join(dir, "args.json");
+	const f = fakePi();
+	registerPrWatch(f.pi, script(recording(out)));
+	await call(f, { pr: 48, repo: "a" }, { ...ctx, cwd: dir });
+	await until(() => f.sent.length > 0);
+	const args = JSON.parse(readFileSync(out, "utf8")) as string[];
+	const after = (flag: string) => args[args.indexOf(flag) + 1];
+	assert.deepEqual([after("--repo"), after("--pr"), after("--checks"), after("--review"), after("--review-check")], [join(dir, "a"), "48", "ci", "local", "AI review"]);
+	const untrusted = fakePi();
+	registerPrWatch(untrusted.pi, script(recording(out)));
+	await call(untrusted, { pr: 48, repo: "a" }, { ...ctx, cwd: dir, isProjectTrusted: () => false });
+	await until(() => untrusted.sent.length > 0);
+	const plain = JSON.parse(readFileSync(out, "utf8")) as string[];
+	assert.deepEqual([plain[plain.indexOf("--checks") + 1], plain[plain.indexOf("--review") + 1]], ["local", "local"], "an untrusted project's modes don't count");
+});
+
+test("watch_pr: a repo outside the session folder is refused; another PR gets its own watcher", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pr-watch-tool-two-"));
+	made.push(dir);
+	const f = fakePi();
+	registerPrWatch(f.pi, script(recording(join(dir, "args.json"), 300)));
+	assert.match(text(await call(f, { pr: 1, repo: ".." }, { ...ctx, cwd: dir })), /inside the session folder/);
+	const first = await call(f, { pr: 1 }, { ...ctx, cwd: dir });
+	const second = await call(f, { pr: 2 }, { ...ctx, cwd: dir });
+	assert.notEqual(second.details.pid, first.details.pid, "PR #2 gets a watcher of its own");
+	assert.match(text(await call(f, { pr: 1 }, { ...ctx, cwd: dir })), /already running/);
+	await until(() => f.sent.length >= 2);
+});
+
+test("watch_pr: a watcher started without pr doesn't answer for another PR (round 4, F22)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pr-watch-tool-plain-"));
+	made.push(dir);
+	const f = fakePi();
+	registerPrWatch(f.pi, script(recording(join(dir, "args.json"), 300)));
+	const plain = await call(f, {}, { ...ctx, cwd: dir });
+	const other = await call(f, { pr: 49 }, { ...ctx, cwd: dir });
+	assert.notEqual(other.details.pid, plain.details.pid, "PR #49 gets its own watcher");
+	await until(() => f.sent.length >= 2);
 });

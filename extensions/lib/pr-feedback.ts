@@ -6,7 +6,8 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { resolveModes, type Modes } from "./modes.ts";
 
 export type ItemKind = "thread" | "review" | "comment" | "changes-requested";
 
@@ -41,6 +42,26 @@ interface Comment {
 }
 
 /**
+ * The gate modes of a watcher run by hand: the edition's guard config (`folder`: `.claude` or `.pi`) in the main checkout
+ * of the repository holding `dir` (a worktree reads its main checkout's). The session's hooks pass their own modes to
+ * the watcher instead, since a session folder's config may be elsewhere (a folder of repositories).
+ */
+export function projectModes(dir: string, folder: ".claude" | ".pi"): Modes {
+	const common = spawnSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" });
+	const top = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+	const gitDir = common.status === 0 ? common.stdout.trim() : undefined;
+	const root = gitDir !== undefined && basename(gitDir) === ".git" ? dirname(gitDir) : top.status === 0 ? top.stdout.trim() : dir;
+	const file = join(root, folder, "guard.json");
+	if (!existsSync(file)) return resolveModes({});
+	try {
+		const config = JSON.parse(readFileSync(file, "utf8")) as unknown;
+		return resolveModes(config && typeof config === "object" ? (config as Record<string, unknown>) : {});
+	} catch {
+		return resolveModes({});
+	}
+}
+
+/**
  * `prFeedback` of the repository holding `dir`, from its `.claude/guard.json`, else `.pi/guard.json`; `{}` when
  * neither exists or the file can't be read.
  */
@@ -70,9 +91,10 @@ export interface PrData {
 	/** The head branch is in a fork; `headRepositoryOwner` says whose. */
 	isCrossRepository?: boolean;
 	headRepositoryOwner?: { login: string } | null;
+	author?: { login: string } | null;
 	commits?: Connection<{ commit: { oid: string; statusCheckRollup?: { state: string; contexts?: Connection<{ __typename?: string; name?: string; conclusion?: string | null; context?: string; state?: string }> } | null } }>;
 	reviewThreads: Connection<{ id: string; isResolved: boolean; path?: string | null; line?: number | null; comments: Connection<Comment> }>;
-	reviews: Connection<{ id: string; author: Author | null; body: string; state: string; url: string; submittedAt: string | null }>;
+	reviews: Connection<{ id: string; author: Author | null; body: string; state: string; url: string; submittedAt: string | null; authorAssociation?: string; commit?: { oid: string } | null }>;
 	latestOpinionatedReviews: Connection<{ id: string; author: Author | null; state: string; url: string }>;
 	comments: Connection<Comment>;
 }
@@ -199,6 +221,12 @@ export interface PrState {
 	error: string | null;
 	/** False when the repository's remotes aren't on a GitHub host: the gate stays silent there. */
 	github: boolean;
+	/** The PR's author (the PR watcher's server review must come from someone else). */
+	author?: string | null;
+	/** The PR's submitted reviews, with the commit each one reviewed and who wrote it (GitHub's author association, a bot). */
+	reviews?: Array<{ author: string | null; commit: string | null; state: string; association?: string | null; bot?: boolean }>;
+	/** The head's checks by name (a check run's conclusion, a status's state). */
+	checkRuns?: Array<{ name: string; conclusion: string | null }>;
 }
 
 const AUTHOR = "author { login __typename }";
@@ -221,12 +249,12 @@ export const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      number url state mergeable isCrossRepository headRepositoryOwner { login }
+      number url state mergeable isCrossRepository headRepositoryOwner { login } author { login }
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { nodes {
         __typename ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }
       reviewThreads(last: 100) { totalCount nodes { id isResolved path line
         comments(last: 1) { totalCount nodes { id body url createdAt ${AUTHOR} } } } }
-      reviews(last: 100) { totalCount nodes { id state body url submittedAt ${AUTHOR} } }
+      reviews(last: 100) { totalCount nodes { id state body url submittedAt authorAssociation commit { oid } ${AUTHOR} } }
       latestOpinionatedReviews(first: 100) { totalCount nodes { id state url ${AUTHOR} } }
       comments(last: 100) { totalCount nodes { id body url createdAt ${AUTHOR} } }
     }
@@ -360,6 +388,9 @@ export function collectPrState(opts: { dir: string; branch?: string; number?: nu
 		problems,
 		error: null,
 		github: true,
+		author: node.author?.login ?? null,
+		reviews: node.reviews.nodes.map((r) => ({ author: r.author?.login ?? null, commit: r.commit?.oid ?? null, state: r.state, association: r.authorAssociation ?? null, bot: r.author?.__typename === "Bot" })),
+		checkRuns: contexts.map((c) => ({ name: c.name ?? c.context ?? "unnamed check", conclusion: c.conclusion ?? c.state ?? null })),
 	};
 }
 
@@ -373,6 +404,8 @@ export interface FeedbackCheck {
 	notReady: string[];
 	/** "PR #<n> partly checked: …" per PR with nothing open whose feedback wasn't all read. */
 	partial: string[];
+	/** Every open PR read, with the folder it was read from and its head (the gate modes' watch requirement). */
+	prs?: Array<{ dir: string; pr: number; head: string | null }>;
 	/** "PR feedback not checked: <reason>" per branch whose facts couldn't be collected. */
 	errors: string[];
 }
@@ -394,6 +427,7 @@ export function checkFeedback(
 	const notReady: string[] = [];
 	const partial: string[] = [];
 	const errors: string[] = [];
+	const prs: Array<{ dir: string; pr: number; head: string | null }> = [];
 	const seen = new Set<string>();
 	const urls = new Set<string>();
 	for (const t of touched) {
@@ -414,6 +448,7 @@ export function checkFeedback(
 		}
 		if (urls.has(`${s.url}`)) continue;
 		urls.add(`${s.url}`);
+		if (s.pr !== null) prs.push({ dir: t.dir, pr: s.pr, head: s.head });
 		if (s.open.length === 0) {
 			if (s.problems.length > 0) partial.push(`PR #${s.pr} partly checked: ${s.problems.join("; ")}.`);
 			continue;
@@ -423,8 +458,8 @@ export function checkFeedback(
 		notReady.push(`PR #${s.pr} is not ready: ${items}.`);
 		reasons.push(feedbackReason(s, opts.recheck({ dir: t.dir, branch })));
 	}
-	if (ids.length === 0) return { notReady, partial, errors };
-	return { reason: reasons.join("\n\n"), hash: createHash("sha256").update(ids.sort().join("\n")).digest("hex"), notReady, partial, errors };
+	if (ids.length === 0) return { notReady, partial, errors, prs };
+	return { reason: reasons.join("\n\n"), hash: createHash("sha256").update(ids.sort().join("\n")).digest("hex"), notReady, partial, errors, prs };
 }
 
 /** The folder's current branch, or "" when it has none (not a repository, a detached HEAD) or git ran out of time. */

@@ -246,3 +246,21 @@ test("review process: one review per branch, only on verified code, two rounds b
 	assert.match(gate, /Waived/);
 	assert.match(gate, /conflict-free rebase/);
 });
+
+test("gate modes: the skills describe checks: ci and review: server", () => {
+	const read = (path: string) => readFileSync(join(skillsDir, path), "utf8");
+	assert.match(read("requesting-code-review/SKILL.md"), /`review: server`/);
+	assert.match(read("requesting-code-review/references/review-gate.md"), /## Gate modes/);
+	const workflow = read("git-workflow/SKILL.md");
+	assert.match(workflow, /always under `checks: ci` or `review: server`/, "the watch is required under the modes");
+	assert.match(workflow, /`review-due`/);
+	assert.match(read("git-workflow/references/pr-watch.md"), /\| `review-due` \|/);
+	const verification = read("verification-before-completion/SKILL.md");
+	assert.match(verification, /Under `checks: ci`/);
+	assert.match(verification, /CI is the authority/);
+	assert.match(verification, /done when CI is green/);
+	const ci = read("ci-quality-gates/SKILL.md");
+	assert.match(ci, /`checks: ci`/);
+	assert.match(ci, /`fast`/);
+	assert.match(readFileSync(join(root, "prompts", "finish.md"), "utf8"), /`review-due`/);
+});

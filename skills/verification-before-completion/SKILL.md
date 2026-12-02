@@ -30,6 +30,8 @@ If you haven't run the check in this session after your last change, you can't c
 
 Long-running processes you need (dev server, watcher, emulator) run in the background. Stop only the ones you started, never someone else's, and say which ports you used. Know yours by the process id or record you saved when you started it, not by its port. Started is not ready: a health check or a real request proves it.
 
+**Under `checks: ci`** (guard.json) the local evidence is the fast checks (verify.json `fast`), which a push needs; CI is the authority for the rest. Work is done when CI is green on the PR's head (the watcher's `ready`), not when the fast checks pass: report which checks ran locally and which CI ran, by name.
+
 ## Report honestly
 
 The final message lists:
