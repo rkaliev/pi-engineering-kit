@@ -12,3 +12,7 @@ Gather this before asking the user anything, so that questions are about decisio
 - **Stack:** versions from their source files, not from memory.
 
 Tickets, old task files and docs are hypotheses: check each claim you rely on against the code and its tests. Then write back: **Intent** (one sentence), **Assumptions** (at most five, each one the user can reject) and **Open questions** (only decisions the code cannot answer).
+
+## Splitting a request
+
+Give the later tasks their order and the contracts between them (API, data, events). Split only at seams: each task delivers value or a rollout step and is green on its own. Never cut a coherent change to fit a size; give it a longer plan and ordered commits. Each later task gets its own task file, branch and PR, usually in a fresh session. There is no roadmap file: when a task finishes, its Follow-ups go to the user. A description over about 300 lines or ten criteria usually hides several concerns: if they split at a seam, move the rest to Follow-ups.
