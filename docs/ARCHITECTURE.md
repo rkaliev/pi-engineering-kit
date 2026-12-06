@@ -89,7 +89,7 @@ Thanks to this split, the package does not duplicate itself: the definition-of-d
 
 | Skill | Why |
 |---|---|
-| `choosing-a-stack` | The stack is chosen for reliability in the domain. A table of defaults per platform. **Choosing a stack is always a fork for the user.** Versions are checked against official sources, not memory |
+| `choosing-a-stack` | The stack is chosen for reliability in the domain. A table of defaults per platform. **Choosing a stack is a fork for the user**, unless they hand it over: then the agent decides and says so. Versions are checked against official sources, not memory |
 | `onboarding-existing-codebase` | CI is the truth; commands are proven by running them. The output is an AGENTS.md from the template, with its Docs section filled in, and `.pi/verify.json` |
 | `changing-legacy-code` | Characterization tests, seams, sprout/wrap, strangler fig. Delete only your own orphans: a strange branch may be a requirement |
 
