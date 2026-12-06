@@ -23,24 +23,23 @@ When in doubt, take the heavier path. Hidden complexity found mid-task moves you
 
 ## 2. Understand
 
-1. Build the context map first (`references/context-map.md`): request, relevant files, patterns, key types, test conventions, in-flight work, standards, stack. Then write back Intent, up to five Assumptions and the Open questions.
-2. If the request contains several independent subsystems, say so before refining any one of them and propose separate tasks: the one to start now, and the others one line each in its Follow-ups, with order and the contracts between them (API, data, events). Split only at seams: each task delivers value or a rollout step and is green on its own. Never cut a coherent change to fit a size; give it a longer plan and ordered commits. Each later task gets its own task file, branch and PR, usually in a fresh session. There is no roadmap file: when a task finishes, its Follow-ups go to the user.
-3. Ask about purpose, users, constraints and success criteria. Ask **one question per message**, multiple choice where possible. Don't re-ask what the request already answers.
-4. Write back your understanding: the outcome, the constraints and the success criteria, separating what the user said from your assumptions. Invite correction.
+1. Build the context map first (`references/context-map.md`), then write back Intent, up to five Assumptions and the Open questions.
+2. If the request contains several independent subsystems, say so before refining any one of them and propose separate tasks: the one to start now, and the others one line each in its Follow-ups. How to split: `references/context-map.md`.
+3. **Ask only what changes the result:** a question whose answer changes what gets built and that neither the request nor the repo answers. Otherwise state your call and reason as a proposal the user can correct. Process calls are yours (file locations, documents, whether to read further): make them and say so. Purpose, users, constraints and success criteria are ground to cover, not a questionnaire. If the request doesn't say why, ask that first, openly, with no options or examples. Once the why is known, a choice you can name gets options, their trade-offs and your recommendation. Ask **one question per message**, saying what the answer changes. A stack the user hands you is your call: choose and say so (choosing-a-stack).
+4. Write back your understanding (outcome, constraints, success criteria), separating what the user said from your assumptions. Invite correction.
 
-For the domain, also ask about the things that are expensive to change later. For money: currency, rounding and idempotency. For POS: offline mode and fiscal law. For mobile and desktop: target OS versions and distribution channel. Load the matching platform or domain skill if one exists.
+Also settle what is expensive to change later: for money, currency, rounding and idempotency; for POS, offline mode and fiscal law; for mobile and desktop, OS versions and distribution. Load the matching platform or domain skill.
 
 ## 3. Design
 
-- **Bounded:** present a short design in chat: the approach, the files touched, how each criterion will be tested. Then **stop and wait for an explicit yes**. Presenting and starting in the same message skips the gate.
+- **Bounded:** present a short design: the approach, the files touched, how each criterion will be tested. Then **stop and wait for an explicit yes**. Presenting and starting in the same message skips the gate. If the context leaves nothing open, this design is your first reply.
 - **Architectural:**
   1. Propose 2–3 approaches with trade-offs, recommended one first. Apply YAGNI to every option.
   2. Present the design in sections sized to their complexity: architecture, components and interfaces, data flow, error handling, testing, rollout or migration. Confirm each section.
-  3. Design small units with one purpose and clear interfaces. In existing code, follow its patterns; include only the refactors this goal needs.
-  4. On a work branch (git-workflow), write the task file `docs/tasks/YYYY-MM-DD-<topic>.md` from `../../templates/task.md`, keeping its exact headings: the user's request verbatim, then the description; Plan and Progress stay "None yet". A description over about 300 lines or ten criteria usually hides several concerns: if they split at a seam, move the rest to Follow-ups.
-  5. Self-review the description: no TBDs, no contradictions, no requirement readable two ways, every criterion has a way to verify it, scope fits one plan.
+  3. Keep units small, with one purpose and clear interfaces; follow existing patterns, with only the refactors this goal needs.
+  4. On a work branch (git-workflow), write the task file `docs/tasks/YYYY-MM-DD-<topic>.md` from `../../templates/task.md`, keeping its exact headings: the user's request verbatim, then the description; Plan and Progress stay "None yet". A task file it replaces is deleted in the same commit; git keeps it.
+  5. **Builder check** (`references/builder-check.md`): a fresh `scout` (pi-subagents), never `reviewer`, reads the file as its implementer. Write in what is answered, mark your minor calls **assumed**, and bring the user's questions in one message.
   6. Ask the user to review the file. Only the user approves: on their explicit yes, set `Status: design approved (YYYY-MM-DD)` and commit the task file. The next step is **writing-plans**. Invoke nothing else.
-  7. When a new task file replaces an old one, delete the old one in the same commit; git keeps it.
 
 For a task someone else will do, `/new-task` writes the same file with only the description.
 
@@ -53,3 +52,5 @@ For a task someone else will do, `/new-task` writes the same file with only the 
 | "I know this kind of app" | Bounded measures the repo, not your familiarity. |
 | "The spike works, I'll keep it" | Keeping it is a new request. Classify it. |
 | "They liked the design, so the plan is approved" | Design and plan each need their own approval. |
+| "I'll offer a menu of reasons" | Ask why openly. Options steer. |
+| "I'll ask where to put the doc" | Process calls are yours. Make it and say so. |

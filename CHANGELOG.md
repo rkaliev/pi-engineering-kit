@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **choosing-a-stack:** a stack choice the user hands over is the agent's call, stated as such.
+- **The `/brainstorm` prompt** asks only what changes the result.
+- **brainstorming asks fewer, better questions.** It asks only what changes the result and isn't answered by the request or the repo, and states the rest as calls you can correct; process calls (where files go, documents) are its own. When the request doesn't say why, that comes first, as an open question with no options or examples; a choice it can name comes with options, trade-offs and a recommendation. On the Bounded path, when nothing is open, it is told to make the short design its first reply; for a fully specified request made in chat the agent still often implements at once (known gap).
+- **Builder check on the Architectural path.** Before you review the task file, a fresh `scout` (never `reviewer`) reads it as its implementer and lists what it would still have to ask; the answered points go into the file, minor calls are marked assumed, and your questions come in one message (`brainstorming/references/builder-check.md`).
+- **using-skills: "Requirements in a file or ticket" route to test-driven-development**, so a change described only in chat is meant to go through brainstorming; a detailed chat request may still go straight to test-driven-development, for a reason not yet known (known gap).
+
 ## 0.45.0
 
 - **Gate modes: `checks` and `review` in `.pi/guard.json`.** Both default to `local`, which keeps every gate as it was, and count only in a trusted project. A project whose CI runs every check on each PR, or that has a reviewer on the server, can make the local loop lighter; landing on the base keeps the review gate's rules in every mode, and under `checks: ci` a local landing (a push to the base, a local merge; not a PR merge) also needs every check passed on the landed commit. A value the kit doesn't know, or a `fast` list naming an unknown command, is told to you once per session.

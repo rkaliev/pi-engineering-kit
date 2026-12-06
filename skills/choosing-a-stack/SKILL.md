@@ -5,7 +5,7 @@ description: Use when starting a new project, service or app, or when choosing a
 
 # Choosing a stack
 
-Pick for **reliability in this domain**, not novelty. The best stack is the one that will still be supported, hireable and secure in five years, and that fits the platform and compliance constraints. **A stack choice is a fork: present options and ask the user.**
+Pick for **reliability in this domain**, not novelty. The best stack is the one that will still be supported, hireable and secure in five years, and that fits the platform and compliance constraints. **A stack choice is a fork: present options and ask the user**, unless they hand it to you: then score the candidates, decide, and say it is your call.
 
 In an existing codebase the stack is already chosen. Use what is there (changing-legacy-code) unless the user explicitly asks for a migration.
 

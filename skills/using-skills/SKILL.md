@@ -30,7 +30,7 @@ When unsure, take the heavier path. If hidden complexity shows up mid-task, stop
 | Situation | Skill |
 |---|---|
 | Build, add or change behavior | brainstorming |
-| Settled requirements (spec, task file, ticket) | test-driven-development before any code |
+| Requirements in a file or ticket | test-driven-development before any code |
 | Bug, failing test, unexpected behavior | systematic-debugging |
 | Unfamiliar or legacy repo, no AGENTS.md | onboarding-existing-codebase |
 | New project, or a technology choice | choosing-a-stack |
