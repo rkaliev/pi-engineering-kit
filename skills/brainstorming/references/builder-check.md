@@ -14,8 +14,10 @@ Read the file and the code it names. Report only the questions you would need an
 this well: places where you would have to guess and a wrong guess would matter. For each, give the question
 and why the answer changes the plan. Rank them, most important first.
 
-Skip what the file explicitly leaves to the implementer, what you could reasonably decide yourself, and
-wording nitpicks. If nothing important is left, say "nothing important left".
+Also report a criterion with no way to verify it, and more work than one plan holds (over about 300 lines
+or ten criteria). Skip what the file explicitly leaves to the implementer, what you could reasonably decide
+yourself, and wording nitpicks. If nothing important is left, say "nothing important left". Do not edit or
+create any file; reply with the questions only.
 ```
 
 Without subagents, do the same read yourself in a separate pass: re-open the file cold and answer that prompt.

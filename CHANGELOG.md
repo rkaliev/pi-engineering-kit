@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- **brainstorming asks fewer, better questions.** It asks only what changes the result and isn't answered by the request or the repo, and states the rest as calls you can correct; process calls (where files go, documents) are its own. When the request doesn't say why, that comes first, as an open question with no options or examples; a choice it can name comes with options, trade-offs and a recommendation. When nothing is open, its first reply is the short design for approval.
+- **choosing-a-stack:** a stack choice the user hands over is the agent's call, stated as such. The `/brainstorm` prompt asks only what changes the result.
+- **brainstorming asks fewer, better questions.** It asks only what changes the result and isn't answered by the request or the repo, and states the rest as calls you can correct; process calls (where files go, documents) are its own. When the request doesn't say why, that comes first, as an open question with no options or examples; a choice it can name comes with options, trade-offs and a recommendation. On the Bounded path, when nothing is open, it is told to make the short design its first reply; for a fully specified request made in chat the agent still often implements at once (known gap).
 - **Builder check on the Architectural path.** Before you review the task file, a fresh `scout` (never `reviewer`) reads it as its implementer and lists what it would still have to ask; the answered points go into the file, minor calls are marked assumed, and your questions come in one message (`brainstorming/references/builder-check.md`).
-- **using-skills: "Written requirements (spec, task file, ticket)" route to test-driven-development**; a change described only in chat goes through brainstorming.
+- **using-skills: "Requirements in a file or ticket" route to test-driven-development**, so a change described only in chat is meant to go through brainstorming; a detailed chat request still reads as a spec and goes to test-driven-development (known gap).
 
 ## 0.45.0
 
