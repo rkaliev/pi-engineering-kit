@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.46.0
 
 - **choosing-a-stack:** a stack choice the user hands over is the agent's call, stated as such.
 - **The `/brainstorm` prompt** asks only what changes the result.
